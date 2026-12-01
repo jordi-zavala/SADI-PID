@@ -325,21 +325,34 @@ function log(msg,tipo){logEl.innerHTML='';const d=document.createElement('div');
 function setStatus(t,c){statusEl.textContent=t;statusEl.className='status'+(c?' '+c:'');}
 let escaneando=false;
 const enPortal=location.hostname==='192.168.4.1';
-// nuevo=false usa la lista guardada (no corta la red del portal); nuevo=true fuerza un escaneo real
+function mostrarRedes(d,nuevo){
+  const previa=selectEl.value;
+  const redes=Array.isArray(d.redes)?d.redes.filter((s,i,a)=>Boolean(s)&&a.indexOf(s)===i):[];
+  selectEl.innerHTML='';
+  if(redes.length===0){selectEl.innerHTML='<option value="">No se encontraron redes</option>';numRedesEl.textContent='0';
+    log('⚠️ No se detectaron redes. Presiona "Volver a escanear".','err');setStatus('SIN REDES');return;}
+  redes.forEach(s=>{const op=document.createElement('option');op.value=s;op.textContent=s;selectEl.appendChild(op);});
+  if(redes.includes(previa))selectEl.value=previa;
+  numRedesEl.textContent=String(redes.length);estadoRedEl.textContent=String(redes.length);
+  if(nuevo&&d.codigo<0)log('⚠️ El escaneo falló; se muestra la lista anterior ('+redes.length+'). Intenta de nuevo.','err');
+  else if(nuevo&&d.codigo===0)log('⚠️ El escaneo no encontró redes; se muestra la lista anterior.','err');
+  else log('📶 '+redes.length+' red(es) encontradas.','ok');
+  setStatus('LISTO','ok');
+}
+// nuevo=false: lista guardada.  nuevo=true: escaneo en el ESP32 y se consulta hasta que termina.
 function cargarRedes(nuevo){
-  if(escaneando)return;escaneando=true;
-  selectEl.innerHTML='<option value="">Buscando redes...</option>';setStatus('ESCANEANDO','wait');
-  if(nuevo&&enPortal)log('⏳ Escaneando: la red SADI_Config se corta unos segundos, espera...');
-  fetch('/escanear'+(nuevo?'?nuevo=1':'')).then(r=>r.json()).then(data=>{
-    selectEl.innerHTML='';
-    const redes=Array.isArray(data)?data.filter((s,i,a)=>Boolean(s)&&a.indexOf(s)===i):[];
-    if(redes.length===0){selectEl.innerHTML='<option value="">No se encontraron redes</option>';numRedesEl.textContent='0';
-      log('⚠️ No se detectaron redes. Presiona "Volver a escanear".','err');setStatus('SIN REDES');return;}
-    redes.forEach(s=>{const op=document.createElement('option');op.value=s;op.textContent=s;selectEl.appendChild(op);});
-    numRedesEl.textContent=String(redes.length);estadoRedEl.textContent=String(redes.length);
-    log('📶 '+redes.length+' red(es) encontradas.','ok');setStatus('LISTO','ok');
-  }).catch(()=>{selectEl.innerHTML='<option value="">Error al escanear</option>';log('❌ No se pudo obtener la lista de redes.','err');setStatus('ERROR');})
-  .finally(()=>{escaneando=false;});
+  if(escaneando)return;escaneando=true;btnEscanear.disabled=true;
+  setStatus('ESCANEANDO','wait');if(nuevo)log('⏳ Buscando redes (unos segundos)...');
+  const t0=Date.now();
+  const fin=()=>{escaneando=false;btnEscanear.disabled=false;};
+  const pedir=url=>fetch(url,{cache:'no-store'}).then(r=>r.json()).then(d=>{
+    if(d.escaneando&&Date.now()-t0<20000){setTimeout(()=>pedir('/escanear'),800);return;}
+    mostrarRedes(d,nuevo);fin();
+    if(!nuevo&&!(d.redes&&d.redes.length))cargarRedes(true); // lista vacía al abrir: escanear solo
+  }).catch(()=>{
+    if(Date.now()-t0<20000){setTimeout(()=>pedir('/escanear'),1500);return;}
+    log('❌ No se pudo obtener la lista de redes.','err');setStatus('ERROR');fin();});
+  pedir('/escanear'+(nuevo?'?nuevo=1':''));
 }
 formEl.addEventListener('submit',e=>{
   e.preventDefault();
@@ -687,7 +700,7 @@ btnBorrar.onclick=()=>{
   fetch('/borrar',{method:'POST'}).then(cargar);
 };
 $('btnAct').onclick=cargar;
-cargar();setInterval(cargar,10000);
+cargar();setInterval(cargar,2000);
 </script>
 </body>
 </html>)rawliteral";
@@ -698,7 +711,8 @@ cargar();setInterval(cargar,10000);
 const char* LOG_FILE     = "/registro.csv";
 const char* LOG_FILE_ANT = "/registro_ant.csv";
 const char* LOG_ENCABEZADO = "fecha,t_inc,h_inc,t_amb,sp_t,u_pid_pct,rele,estado";
-constexpr unsigned long Registro_Intervalo_ms = 10000;  // una fila cada 10 s
+constexpr unsigned long Registro_Intervalo_ms = 2000;   // una fila cada 2 s (= muestreo de los DHT22)
+constexpr unsigned long Registro_CSV_ms       = 10000;  // al CSV en flash solo cada 10 s (cabe ~2 días)
 constexpr unsigned long Registro_Flush_ms     = 60000;  // escribe a flash cada 60 s
 constexpr size_t Registro_Max_Bytes = 768 * 1024;       // al llenarse pasa a registro_ant.csv
 
@@ -708,7 +722,7 @@ char Registro_RAM[REG_RAM][REG_LARGO];
 int Registro_Head = 0, Registro_Count = 0;
 String Registro_Pendiente;
 bool fsOk = false;
-unsigned long Ultimo_Registro_ms = 0, Ultimo_Flush_ms = 0;
+unsigned long Ultimo_Registro_ms = 0, Ultimo_CSV_ms = 0, Ultimo_Flush_ms = 0;
 
 void Crear_Archivo_Registro() {
     File f = LittleFS.open(LOG_FILE, FILE_WRITE);
@@ -959,32 +973,50 @@ void escaneoInicial() {
     WiFi.scanDelete();
 }
 
-void manejarEscanear() {
-    // Sin ?nuevo=1 se responde la última lista: en el portal un escaneo real apaga el AP
-    // unos segundos y el celular se desconecta al abrir la página.
-    if (!webServer.hasArg("nuevo") && Redes_Cache != "[]") {
-        webServer.send(200, "application/json", Redes_Cache);
-        return;
-    }
-    int n;
-    if (Modo_Portal) {
-        // En el portal se reinicia el radio para evitar conflictos del escaneo en AP+STA
-        WiFi.mode(WIFI_OFF);
-        delay(1000);
-        WiFi.mode(WIFI_STA);
-        delay(100);
-        n = escanearRedes();
-        WiFi.mode(WIFI_AP_STA);
-        WiFi.softAP(AP_SSID);
-    } else {
-        // Conectado a una red: NO apagar el radio (se perdería la conexión)
-        n = escanearRedes();
-    }
+// ---- Escaneo asíncrono: no apaga el AP ni bloquea el control/servidor ----
+bool Escaneo_En_Curso = false;
+unsigned long Inicio_Escaneo_ms = 0;
+constexpr unsigned long Escaneo_Timeout_ms = 15000;
 
-    if (n >= 0) Redes_Cache = construirListaRedes(n);
+void Revisar_Escaneo() {
+    if (!Escaneo_En_Curso) return;
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING && millis() - Inicio_Escaneo_ms < Escaneo_Timeout_ms) return;
+
+    Escaneo_En_Curso = false;
+    if (n == WIFI_SCAN_RUNNING) n = WIFI_SCAN_FAILED;  // se pasó del tiempo
+    Ultimo_Codigo_Scan = n;
+    if (n > 0) Redes_Cache = construirListaRedes(n);   // con 0 o fallo se conserva la lista anterior
     WiFi.scanDelete();
-    Serial.println("/escanear -> " + String(n) + " redes");
-    webServer.send(200, "application/json", Redes_Cache);
+    Serial.println("Escaneo -> " + String(n) + " redes");
+}
+
+bool Iniciar_Escaneo() {
+    if (Escaneo_En_Curso) return true;
+    WiFi.scanDelete();
+    // En el portal la parte STA no debe estar intentando conectarse, o el escaneo falla (-2)
+    if (Modo_Portal) WiFi.disconnect(false, false);
+    int r = WiFi.scanNetworks(true /*async*/, false /*ocultas*/);
+    if (r == WIFI_SCAN_FAILED) {
+        delay(200);
+        r = WiFi.scanNetworks(true, false);
+    }
+    Escaneo_En_Curso = (r == WIFI_SCAN_RUNNING);
+    Inicio_Escaneo_ms = millis();
+    if (!Escaneo_En_Curso) Ultimo_Codigo_Scan = r;
+    return Escaneo_En_Curso;
+}
+
+// GET /escanear          -> estado + última lista
+// GET /escanear?nuevo=1  -> además inicia un escaneo nuevo
+// Respuesta: {"escaneando":bool,"codigo":n,"redes":[...]}
+void manejarEscanear() {
+    if (webServer.hasArg("nuevo")) Iniciar_Escaneo();
+    else Revisar_Escaneo();
+    String j = "{\"escaneando\":" + String(Escaneo_En_Curso ? "true" : "false") +
+               ",\"codigo\":" + String(Ultimo_Codigo_Scan) + ",\"redes\":" + Redes_Cache + "}";
+    webServer.sendHeader("Cache-Control", "no-cache");
+    webServer.send(200, "application/json; charset=utf-8", j);
 }
 
 void manejarDiag() {
@@ -1115,7 +1147,7 @@ void Lazo_de_Control()
 }
 
 // Una fila de registro: lecturas, setpoint, salida del PID, relé y estado de los sensores
-void Registrar_Datos()
+void Registrar_Datos(bool a_csv)
 {
   float T_inc, H_inc, T_amb;
   unsigned long t_amb;
@@ -1140,8 +1172,10 @@ void Registrar_Datos()
            Setpoint, PID_Temperatura.u * 100.0f,
            Rele_Humedad_Encendido ? "ON" : "OFF", estado);
 
-  Registro_Pendiente += linea;
-  Registro_Pendiente += '\n';
+  if (a_csv) {
+    Registro_Pendiente += linea;
+    Registro_Pendiente += '\n';
+  }
   Registro_Head = (Registro_Head + 1) % REG_RAM;
   if (Registro_Count < REG_RAM) Registro_Count++;
 }
@@ -1292,9 +1326,12 @@ void loop()
 
   if (millis() - Ultimo_Registro_ms >= Registro_Intervalo_ms) {
     Ultimo_Registro_ms = millis();
-    Registrar_Datos();
+    const bool a_csv = (millis() - Ultimo_CSV_ms >= Registro_CSV_ms);
+    if (a_csv) Ultimo_CSV_ms = millis();
+    Registrar_Datos(a_csv);
   }
   Flush_Registro();
+  Revisar_Escaneo();
 
   enviarDatosScope();
 }
