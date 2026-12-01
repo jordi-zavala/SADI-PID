@@ -2,16 +2,12 @@
 #include <math.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <freertos/queue.h>
-#include <freertos/semphr.h>
 #include <DHT.h>
 #include <WiFi.h>
 #include <WebServer.h>
-#include <WiFiClientSecure.h>
 #include <DNSServer.h>
 #include <Preferences.h>
 #include <ESPmDNS.h>
-#include <LittleFS.h>
 #include <WebSocketsServer.h>
 
 // ============================================================
@@ -20,63 +16,118 @@
 #define TIPO_DHT DHT22
 #define EN_Calentador 5
 #define RPWM_Calentador 6
-#define IN2_Humedad 7
+#define Rele_Humedad 7            // IN del módulo relé del humidificador
 #define IN4_Ventilador 15
 #define Sensor_DHT22_Sistema 16
 #define Sensor_DHT22_Ambiental 17
 #define Ventilador_EN_B 18
-#define Dosificador_de_Humedad_EN_A 8
+
+// Nivel lógico que ENCIENDE el relé (muchos módulos son activos en bajo: cambia a false)
+constexpr bool Rele_Activo_En_Alto = true;
 
 // ============================================================
 // VARIABLES DEL SISTEMA
 // ============================================================
-String usuarios_Permitidos[20];
 String Nombre_Wifi_Guardado = "";
 String Password_Wifi_Guardado = "";
 
-// Configuración Puente H
+// Configuración Puente H (calentador)
 constexpr int FREQ = 15000, RESOLUTION = 8;
+constexpr int PWM_MAXIMO = (1 << RESOLUTION) - 1; // 255
 
-float Feed_Forward_Temperatura, Feed_Forward_Humedad, Setpoint = 37.5, Setpoint_Humedad = 60.0, Temperatura_Ambiental;
-
-// Configuración de los tiempos del sistema.
-constexpr double Tiempo_Maximo_Ejecucion = 1.2e3, Tiempo_de_Muestreo = 2;
-constexpr double Tiempo_de_Subida_Sistema = 172.0;
+// Configuración de los tiempos del sistema (segundos).
+constexpr double Tiempo_de_Muestreo = 2;
 constexpr double Tiempo_de_Subida_Sistema_Temperatura = 172.0,
                  Tiempo_de_Retardo_Sistema_Temperatura = 4,
                  Tiempo_de_Subida_Sensor_Temperatura = 26.38,
                  Tiempo_de_Retardo_Sensor_Temperatura = 4.2;
 
-constexpr double Tiempo_de_Subida_Sistema_Humedad = 100.0,
-                 Tiempo_de_Retardo_Sistema_Humedad = 4.2,
-                 Tiempo_de_Subida_Sensor_Humedad = 26.38,
-                 Tiempo_de_Retardo_Sensor_Humedad = 5.0;
+// Ganancia de la planta: °C por unidad de entrada normalizada (0 = apagado, 1 = PWM al 100 %).
+constexpr double K_Temperatura = 68.50;
 
-constexpr double K_Temperatura = 68.50, K_Humedad = 40;
+// Seguridad
+constexpr unsigned long Limite_Sensor_Sin_Datos_ms = 10000; // sin lecturas válidas -> salidas apagadas
+constexpr unsigned long Tiempo_Minimo_Rele_ms = 10000;      // protege el relé de conmutaciones rápidas
 
 // ============================================================
-// VARIABLES PID
+// PARÁMETROS AJUSTABLES DESDE LA INTERFAZ (se guardan en memoria flash)
 // ============================================================
-float a0_T1 = 1 - exp(-Tiempo_de_Muestreo / Tiempo_de_Subida_Sistema_Temperatura);
-float b0_T1 = 0.1;
+float Setpoint = 37.5;                     // °C
+float Setpoint_Humedad = 60.0;             // %HR
+float Histeresis_Humedad = 3.0;            // ±%HR alrededor del setpoint
+float Temperatura_Maxima_Seguridad = 40.0; // °C: por encima se apaga el calentador
+float Kp_Temperatura = 0;                  // se calcula en setup() si no hay valor guardado
+float Ti_Temperatura = Tiempo_de_Subida_Sistema_Temperatura; // s
 
-float a0_H1 = 1 - exp(-Tiempo_de_Muestreo / Tiempo_de_Subida_Sistema_Humedad);
-float b0_H1 = 0.1;
+struct Parametro {
+  const char* k;       // clave (formulario, JSON y Preferences)
+  const char* nombre;
+  const char* unidad;
+  float min, max, paso;
+  float* valor;
+};
 
-float Kpd = 0, Kid = 0, Kdd = 0;
+Parametro PARAMETROS[] = {
+  {"sp",    "Setpoint temperatura",          "°C",  30.0, 40.0, 0.1,   &Setpoint},
+  {"sph",   "Setpoint humedad",              "%",   30.0, 90.0, 1.0,   &Setpoint_Humedad},
+  {"hist",  "Histéresis humedad (±)",        "%",    0.5, 10.0, 0.5,   &Histeresis_Humedad},
+  {"tmax",  "Temperatura máxima (corte)",    "°C",  35.0, 45.0, 0.5,   &Temperatura_Maxima_Seguridad},
+  {"kp",    "Kp temperatura",                "",   0.005,  0.5, 0.001, &Kp_Temperatura},
+  {"ti",    "Ti temperatura",                "s",   20.0, 600.0, 1.0,  &Ti_Temperatura},
+};
+constexpr size_t N_PARAMETROS = sizeof(PARAMETROS) / sizeof(PARAMETROS[0]);
 
-float X0_Temperatura[4] = {0, 0, 0, 0};
-float Y0_Temperatura[4] = {0, 0, 0, 0};
-float X0_Humedad[4] = {0, 0, 0, 0};
-float Y0_Humedad[4] = {0, 0, 0, 0};
+// ============================================================
+// CONTROLADOR PID DE TEMPERATURA (forma de velocidad / incremental)
+//
+//   u_pid[k] = u_pid[k-1] + (Kp+Ki+Kd)·e[k] - (Kp+2Kd)·e[k-1] + Kd·e[k-2]
+//   u[k]     = u_pid[k] + u_ff[k]          (normalizada 0..1)
+//
+// Anti-windup: u_pid se satura para que u quede dentro de [0, 1].
+// La forma de velocidad permite cambiar Kp/Ti en marcha sin saltos en la salida.
+// ============================================================
+struct Controlador_PID {
+  float Kpd = 0, Kid = 0, Kdd = 0; // ganancias discretas
+  float e[3] = {0, 0, 0};          // e[k], e[k-1], e[k-2]
+  float u_pid = 0;                 // parte PID acumulada
+  float u_ff = 0;                  // feed-forward
+  float u = 0;                     // salida total 0..1
+};
 
-float X0_PID_Temperatura[4] = {0, 0, 0, 0};
-float Y0_PID_Temperatura[4] = {0, 0, 0, 0};
-float X0_PID_Humedad[4] = {0, 0, 0, 0};
-float Y0_PID_Humedad[4] = {0, 0, 0, 0};
+Controlador_PID PID_Temperatura;
 
-float Offset_Temperatura = 0.0;
-float Offset_Humedad = 0.0;
+// Kp por la regla de sintonía original (se usa como valor por defecto)
+float Kp_Sintonia(float Tau, float Retardo_sys, float Retardo_Sensor, float Ganancia_Planta)
+{
+  return (Tau * 0.6) / (Ganancia_Planta * (Retardo_Sensor + Retardo_sys + Tiempo_de_Muestreo) * 2.0);
+}
+
+void Aplicar_Ganancias_PID(Controlador_PID &pid, float Kp, float Ti, float Td = 0.0f)
+{
+  pid.Kpd = Kp;
+  pid.Kid = (Kp * Tiempo_de_Muestreo) / Ti;
+  pid.Kdd = (Kp * Td) / Tiempo_de_Muestreo;
+}
+
+void Reiniciar_PID(Controlador_PID &pid)
+{
+  pid.e[0] = pid.e[1] = pid.e[2] = 0;
+  pid.u_pid = pid.u = 0;
+}
+
+void Calculo_PID(Controlador_PID &pid, float sp, float pv)
+{
+  pid.e[0] = sp - pv;
+  const float du = pid.e[0] * (pid.Kpd + pid.Kid + pid.Kdd) -
+                   pid.e[1] * (pid.Kpd + 2 * pid.Kdd) +
+                   pid.e[2] * pid.Kdd;
+
+  pid.u_pid = constrain(pid.u_pid + du, -pid.u_ff, 1.0f - pid.u_ff);
+  pid.u = constrain(pid.u_pid + pid.u_ff, 0.0f, 1.0f);
+
+  pid.e[2] = pid.e[1];
+  pid.e[1] = pid.e[0];
+}
 
 // ============================================================
 // SENSORES DHT22
@@ -84,25 +135,31 @@ float Offset_Humedad = 0.0;
 DHT dht1(Sensor_DHT22_Sistema, TIPO_DHT);
 DHT dht2(Sensor_DHT22_Ambiental, TIPO_DHT);
 
-volatile float Point_Value_Humedad_Incubadora = NAN, Point_Value_Temperatura_Incubadora = NAN, Point_Value_Temperatura_Ambiental = NAN;
+volatile float Point_Value_Humedad_Incubadora = NAN, Point_Value_Temperatura_Incubadora = NAN,
+               Point_Value_Temperatura_Ambiental = NAN;
+volatile unsigned long Ultima_Lectura_Incubadora_ms = 0, Ultima_Lectura_Ambiental_ms = 0;
 portMUX_TYPE muxSensors = portMUX_INITIALIZER_UNLOCKED;
 
-// ============================================================
-// TAREA DE SENSORES
-// ============================================================
 void Lectura_de_sensores(void *)
 {
   TickType_t Ultimo = xTaskGetTickCount();
   for (;;)
   {
-    float Lectura_De_Temperatura_Incubadora = dht1.readTemperature();
-    float Lectura_De_Humedad_Incubadora = dht1.readHumidity();
-    float Lectura_De_Temperatura_Ambiental = dht2.readTemperature();
+    float T_inc = dht1.readTemperature();
+    float H_inc = dht1.readHumidity();
+    float T_amb = dht2.readTemperature();
+    unsigned long ahora = millis();
 
     portENTER_CRITICAL(&muxSensors);
-    if (!isnan(Lectura_De_Humedad_Incubadora)) Point_Value_Humedad_Incubadora = Lectura_De_Humedad_Incubadora;
-    if (!isnan(Lectura_De_Temperatura_Incubadora)) Point_Value_Temperatura_Incubadora = Lectura_De_Temperatura_Incubadora;
-    if (!isnan(Lectura_De_Temperatura_Ambiental)) Point_Value_Temperatura_Ambiental = Lectura_De_Temperatura_Ambiental;
+    if (!isnan(T_inc) && !isnan(H_inc)) {
+      Point_Value_Temperatura_Incubadora = T_inc;
+      Point_Value_Humedad_Incubadora = H_inc;
+      Ultima_Lectura_Incubadora_ms = ahora;
+    }
+    if (!isnan(T_amb)) {
+      Point_Value_Temperatura_Ambiental = T_amb;
+      Ultima_Lectura_Ambiental_ms = ahora;
+    }
     portEXIT_CRITICAL(&muxSensors);
 
     vTaskDelayUntil(&Ultimo, pdMS_TO_TICKS(Tiempo_de_Muestreo * 1000));
@@ -110,91 +167,432 @@ void Lectura_de_sensores(void *)
 }
 
 // ============================================================
-// CONTROL DE ACTUADORES (BTS7960 y L298N)
+// ACTUADORES: calentador (BTS7960, PWM) y humidificador (relé, on/off)
 // ============================================================
+bool Rele_Humedad_Encendido = false;
+unsigned long Ultimo_Cambio_Rele_ms = 0;
+
 void Controlar_Calentador_BTS7960(int velocidad) {
   ledcWrite(RPWM_Calentador, velocidad);
 }
 
-void Controlar_Humedificador_L298N(int velocidad) {
-  digitalWrite(IN2_Humedad, HIGH);
-  ledcWrite(Dosificador_de_Humedad_EN_A, velocidad);
+void Escribir_Rele_Humedad(bool encender) {
+  if (encender != Rele_Humedad_Encendido) Ultimo_Cambio_Rele_ms = millis();
+  Rele_Humedad_Encendido = encender;
+  digitalWrite(Rele_Humedad, (encender == Rele_Activo_En_Alto) ? HIGH : LOW);
+}
+
+void Apagar_Actuadores() {
+  Controlar_Calentador_BTS7960(0);
+  Escribir_Rele_Humedad(false);
+}
+
+// Control on/off con histéresis:
+//   H <= SP - hist  -> enciende     H >= SP + hist  -> apaga     entre ambos -> mantiene
+void Control_OnOff_Humedad(float H)
+{
+  bool deseado = Rele_Humedad_Encendido;
+  if (H <= Setpoint_Humedad - Histeresis_Humedad) deseado = true;
+  else if (H >= Setpoint_Humedad + Histeresis_Humedad) deseado = false;
+
+  if (deseado != Rele_Humedad_Encendido && millis() - Ultimo_Cambio_Rele_ms >= Tiempo_Minimo_Rele_ms)
+    Escribir_Rele_Humedad(deseado);
 }
 
 // ============================================================
-// FEED-FORWARD Y CÁLCULO DE OFFSET DINÁMICO
+// FEED-FORWARD DE TEMPERATURA (entrada estacionaria estimada con el ambiente)
 // ============================================================
-void FeedForward()
+void FeedForward(float T_amb, bool ambiente_valido)
 {
-  portENTER_CRITICAL(&muxSensors);
-  Temperatura_Ambiental = Point_Value_Temperatura_Ambiental;
-  portEXIT_CRITICAL(&muxSensors);
-
-  Feed_Forward_Temperatura = 0.3 * (Setpoint - Temperatura_Ambiental) / K_Temperatura;
-  Feed_Forward_Humedad = 0.3 * (Setpoint_Humedad - Temperatura_Ambiental) / K_Humedad;
-
-  Offset_Temperatura = (1.0 - a0_T1) * Temperatura_Ambiental - b0_T1 * Feed_Forward_Temperatura;
-  Offset_Humedad = (1.0 - a0_H1) * 50.0 - b0_H1 * Feed_Forward_Humedad;
+  PID_Temperatura.u_ff = ambiente_valido
+      ? constrain(0.3f * (Setpoint - T_amb) / (float)K_Temperatura, 0.0f, 1.0f)
+      : 0.0f;
 }
 
 // ============================================================
-// ECUACIONES DE DIFERENCIAS Y PID
+// INTERFAZ WEB (incrustada en el firmware)
 // ============================================================
-void Calculo_Temperatura()
-{
-  Y0_Temperatura[0] = Y0_Temperatura[1] * a0_T1 + X0_Temperatura[1] * b0_T1 + Offset_Temperatura;
-  for (int i = 3; i > 0; i--) {
-    X0_Temperatura[i] = X0_Temperatura[i - 1];
-    Y0_Temperatura[i] = Y0_Temperatura[i - 1];
-  }
+const char PAGINA_WIFI[] PROGMEM = R"rawliteral(<!doctype html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>S.A.D.I · Conexión WiFi</title>
+<link rel="icon" href="data:,">
+<style>
+*{margin:0;padding:0;box-sizing:border-box;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+body{background:#0f172a;color:#e2e8f0;min-height:100vh;display:flex;justify-content:center;align-items:flex-start;padding:16px}
+.phone{width:100%;max-width:380px;background:#1e293b;border-radius:24px;padding:20px;box-shadow:0 20px 40px rgba(0,0,0,.4)}
+.header{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
+.header h1{font-size:1.35rem;font-weight:700;color:#38bdf8;letter-spacing:.5px}
+.status{background:#ef4444;color:#fff;padding:4px 12px;border-radius:20px;font-size:.72rem;font-weight:600}
+.status.ok{background:#22c55e}.status.wait{background:#f59e0b}
+.welcome{background:#0f172a;border-left:4px solid #38bdf8;border-radius:16px;padding:16px;margin-bottom:14px}
+.welcome h2{font-size:1rem;font-weight:700;color:#38bdf8;margin-bottom:8px;line-height:1.3}
+.welcome p{font-size:.8rem;color:#94a3b8;line-height:1.5}.welcome p strong{color:#e2e8f0}
+.info-box{background:#0f172a;border-radius:16px;padding:14px;display:flex;margin-bottom:14px;justify-content:space-between;align-items:center}
+.info-box .left{font-size:.88rem;color:#94a3b8}
+.info-box .estado-texto{margin-top:4px;font-size:.78rem;color:#38bdf8;font-weight:600}
+.info-box .total{font-size:1.35rem;font-weight:700;color:#38bdf8}
+.cards{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:14px}
+.card{background:#0f172a;border-radius:14px;padding:12px 6px;text-align:center}
+.card .number{font-size:1rem;font-weight:700;color:#38bdf8;margin-bottom:2px}
+.card .number.small{font-size:.95rem;color:#34d399}
+.card .label{font-size:.9rem;color:#94a3b8}
+.panel{background:#0f172a;border-radius:16px;padding:14px;margin-bottom:14px;border:1px solid #1e293b}
+.panel-header{display:flex;justify-content:space-between;align-items:center;font-size:.85rem;font-weight:600;color:#38bdf8;margin-bottom:12px}
+.panel-header .badge{background:#334155;color:#94a3b8;padding:2px 8px;border-radius:12px;font-size:.72rem;font-weight:600}
+label.campo{display:block;font-size:.8rem;text-transform:uppercase;letter-spacing:.5px;color:#94a3b8;margin-top:6px;font-weight:600}
+select,input[type=password],input[type=text]{width:100%;padding:11px 12px;border-radius:10px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:.85rem;margin-bottom:12px;outline:none}
+select:focus,input:focus{border-color:#38bdf8}
+.fila-pass{position:relative}
+.ver-pass{position:absolute;right:10px;top:8px;background:none;border:none;color:#64748b;font-size:.7rem;font-weight:600;cursor:pointer;padding:6px}
+.btn-wp{width:100%;border:none;padding:12px;border-radius:12px;font-weight:700;font-size:.9rem;cursor:pointer;transition:.15s}
+.btn-wp.add{background:#0284c7;color:#fff;margin-bottom:8px}
+.btn-wp.ghost{background:#334155;color:#e2e8f0}
+.btn-wp:active{transform:scale(.97);opacity:.9}
+.btn-wp:disabled{background:#475569;opacity:.7}
+.features{background:#0f172a;border-radius:16px;padding:14px;margin-bottom:14px}
+.features h3{font-size:.85rem;font-weight:600;color:#38bdf8;margin-bottom:10px}
+.feature{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid #1e293b;font-size:.78rem;color:#94a3b8;line-height:1.4}
+.feature:last-child{border-bottom:none;padding-bottom:0}
+.feature .ico{font-size:1rem;line-height:1.2}
+.feature strong{display:block;color:#e2e8f0}
+.log{font-size:.75rem;margin-bottom:12px}.log .ok{color:#34d399}.log .err{color:#f87171}
+.footnote{font-size:.7rem;color:#64748b;text-align:center}
+.footnote a{color:#38bdf8;text-decoration:none}
+</style>
+</head>
+<body>
+<div class="phone">
+  <div class="header">
+    <h1>S.A.D.I</h1>
+    <div class="status wait" id="status">SIN CONEXIÓN</div>
+  </div>
+  <div class="welcome">
+    <h2>Bienvenido al sistema incubador S.A.D.I</h2>
+    <p>Sistema de incubación de <strong>control digital</strong>: PID de temperatura y control on/off de humedad.</p>
+    <p style="margin-top:8px">Para comenzar, selecciona la red WiFi a la que se conectará el sistema incubador.</p>
+  </div>
+  <div class="info-box">
+    <div class="left">
+      <div>Paso: <strong>1 de 2</strong></div>
+      <div class="estado-texto" id="estadoModo">Modo configuración (AP)</div>
+    </div>
+    <div class="total">WiFi</div>
+  </div>
+  <div class="cards">
+    <div class="card"><div class="number" id="estadoRed">--</div><div class="label">Red</div></div>
+    <div class="card"><div class="number small" id="numRedes">0</div><div class="label">Redes</div></div>
+    <div class="card"><div class="number small" id="modoAP">AP</div><div class="label">Modo</div></div>
+  </div>
+  <div class="panel">
+    <div class="panel-header">Red WiFi <span class="badge">ESP32-S3</span></div>
+    <form id="configForm">
+      <label class="campo" for="ssid">Red disponible</label>
+      <select id="ssid" required><option value="">Buscando redes...</option></select>
+      <label class="campo" for="password">Contraseña</label>
+      <div class="fila-pass">
+        <input type="password" id="password" placeholder="••••••••  (vacío si la red es abierta)" autocomplete="off">
+        <button type="button" class="ver-pass" id="verPass">VER</button>
+      </div>
+      <div class="log" id="log"></div>
+      <button type="submit" class="btn-wp add" id="btnGuardar">Guardar y conectar</button>
+      <button type="button" class="btn-wp ghost" id="btnEscanear">Volver a escanear</button>
+    </form>
+  </div>
+  <div class="features">
+    <h3>¿Qué hace el sistema S.A.D.I?</h3>
+    <div class="feature"><div class="ico">🌡️</div><div class="txt"><strong>Monitoreo de condiciones</strong>Seguimiento de la temperatura y humedad dentro de la incubadora.</div></div>
+    <div class="feature"><div class="ico">👁️</div><div class="txt"><strong>Seguimiento en tiempo real</strong>Gráfica en vivo (Scope) de temperatura, humedad, error, salida PID y estado del relé.</div></div>
+    <div class="feature"><div class="ico">📍</div><div class="txt"><strong>Control</strong>PID con feed-forward para el foco calentador y on/off con histéresis para el humidificador.</div></div>
+    <div class="feature"><div class="ico">⚠️</div><div class="txt"><strong>Aviso de fallas</strong>Si un sensor deja de responder, el sistema apaga los actuadores y lo indica en el Scope.</div></div>
+  </div>
+  <div class="footnote">S.A.D.I · Instituto Tecnológico de Culiacán · Control Digital · <a href="/scope">Scope</a></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const statusEl=$('status'),selectEl=$('ssid'),passwordEl=$('password'),btnGuardar=$('btnGuardar'),
+      btnEscanear=$('btnEscanear'),verPassBtn=$('verPass'),logEl=$('log'),estadoModoEl=$('estadoModo'),
+      numRedesEl=$('numRedes'),estadoRedEl=$('estadoRed'),modoAPEl=$('modoAP'),formEl=$('configForm');
+function log(msg,tipo){logEl.innerHTML='';const d=document.createElement('div');if(tipo)d.className=tipo;d.textContent=msg;logEl.appendChild(d);}
+function setStatus(t,c){statusEl.textContent=t;statusEl.className='status'+(c?' '+c:'');}
+let escaneando=false;
+function cargarRedes(){
+  if(escaneando)return;escaneando=true;
+  selectEl.innerHTML='<option value="">Buscando redes...</option>';setStatus('ESCANEANDO','wait');
+  fetch('/escanear').then(r=>r.json()).then(data=>{
+    selectEl.innerHTML='';
+    const redes=Array.isArray(data)?data.filter((s,i,a)=>Boolean(s)&&a.indexOf(s)===i):[];
+    if(redes.length===0){selectEl.innerHTML='<option value="">No se encontraron redes</option>';numRedesEl.textContent='0';
+      log('⚠️ No se detectaron redes. Presiona "Volver a escanear".','err');setStatus('SIN REDES');return;}
+    redes.forEach(s=>{const op=document.createElement('option');op.value=s;op.textContent=s;selectEl.appendChild(op);});
+    numRedesEl.textContent=String(redes.length);estadoRedEl.textContent=String(redes.length);
+    log('📶 '+redes.length+' red(es) encontradas.','ok');setStatus('LISTO','ok');
+  }).catch(()=>{selectEl.innerHTML='<option value="">Error al escanear</option>';log('❌ No se pudo obtener la lista de redes.','err');setStatus('ERROR');})
+  .finally(()=>{escaneando=false;});
+}
+formEl.addEventListener('submit',e=>{
+  e.preventDefault();
+  const ssid=selectEl.value.trim(),pass=passwordEl.value;
+  if(!ssid){log('⚠️ Selecciona una red WiFi.','err');return;}
+  btnGuardar.disabled=true;btnGuardar.textContent='Conectando...';setStatus('CONECTANDO','wait');
+  estadoModoEl.textContent='Conectando a '+ssid;log('🔗 Conectando a "'+ssid+'"...');
+  fetch('/guardar',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:'ssid='+encodeURIComponent(ssid)+'&password='+encodeURIComponent(pass)})
+  .then(r=>r.text()).then(resp=>{
+    if(resp.includes('✅')){log(resp+' Conéctate a tu red y abre http://sadi.local/scope','ok');setStatus('GUARDADO','ok');
+      estadoModoEl.textContent='Red guardada, reiniciando';modoAPEl.textContent='STA';estadoRedEl.textContent=ssid.substring(0,6);}
+    else{log('❌ '+resp,'err');setStatus('ERROR');estadoModoEl.textContent='Verifica la contraseña';
+      btnGuardar.disabled=false;btnGuardar.textContent='Guardar y conectar';}
+  }).catch(()=>{log('❌ No hubo respuesta del S.A.D.I. Intenta de nuevo.','err');setStatus('ERROR');
+    btnGuardar.disabled=false;btnGuardar.textContent='Guardar y conectar';});
+});
+verPassBtn.addEventListener('click',()=>{const m=passwordEl.type==='password';passwordEl.type=m?'text':'password';verPassBtn.textContent=m?'OCULTAR':'VER';});
+btnEscanear.addEventListener('click',cargarRedes);
+window.addEventListener('load',()=>{modoAPEl.textContent='AP';cargarRedes();});
+</script>
+</body>
+</html>)rawliteral";
+
+const char PAGINA_SCOPE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>S.A.D.I · Scope</title>
+<link rel="icon" href="data:,">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0f172a;color:#e2e8f0;font-family:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;min-height:100vh;padding:16px;display:flex;justify-content:center}
+.app{width:100%;max-width:1200px;display:flex;flex-direction:column;gap:12px}
+header{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;padding:12px 16px;background:#1e293b;border-radius:16px}
+header h1{font-size:1.1rem;color:#38bdf8;letter-spacing:.5px}
+.status{display:flex;align-items:center;gap:8px;font-size:.8rem;color:#94a3b8}
+.status a{color:#38bdf8;margin-left:12px;text-decoration:none}
+.dot{width:10px;height:10px;border-radius:50%;background:#ef4444;transition:.2s}
+.dot.on{background:#22c55e}
+.falla{display:none;background:#7f1d1d;color:#fecaca;border-radius:12px;padding:10px 14px;font-size:.85rem;font-weight:600}
+.falla.show{display:block}
+.toolbar{display:flex;flex-wrap:wrap;gap:10px;padding:10px 12px;background:#1e293b;border-radius:12px;align-items:center}
+.ch{display:flex;align-items:center;gap:6px;padding:6px 12px;border-radius:20px;background:#0f172a;font-size:.78rem;cursor:pointer;user-select:none;border:1px solid #334155;transition:.15s}
+.ch:hover{border-color:#38bdf8}.ch.off{opacity:.35}
+.sw{width:12px;height:12px;border-radius:3px}
+.spacer{flex:1}
+.btn{padding:8px 14px;border-radius:10px;border:none;background:#334155;color:#e2e8f0;font-size:.78rem;font-weight:600;cursor:pointer;transition:.15s}
+.btn:hover{background:#475569}.btn:active{transform:scale(.95)}
+.btn:disabled{opacity:.5;cursor:default}
+.btn.primary{background:#0284c7}.btn.primary:hover{background:#0ea5e9}
+.btn.warn{background:#b45309}.btn.warn:hover{background:#d97706}
+.scope-wrap{background:#1e293b;border-radius:16px;padding:12px;position:relative}
+canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;background:#060b14}
+.overlay{position:absolute;inset:12px;display:flex;align-items:center;justify-content:center;background:#060b14;border-radius:8px;font-size:.9rem;color:#94a3b8;pointer-events:none;transition:opacity .3s}
+.overlay.hidden{opacity:0}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.stat{background:#1e293b;border-radius:12px;padding:10px 14px}
+.stat .label{font-size:.7rem;color:#94a3b8;text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px}
+.stat .value{font-size:1.15rem;font-weight:700;font-variant-numeric:tabular-nums}
+.panel{background:#1e293b;border-radius:16px;padding:14px 16px}
+.panel h2{font-size:.95rem;color:#38bdf8;margin-bottom:4px}
+.panel .sub{font-size:.75rem;color:#94a3b8;margin-bottom:12px}
+.ajustes{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
+.ajuste{background:#0f172a;border-radius:12px;padding:10px 12px;border:1px solid transparent}
+.ajuste.cambiado{border-color:#f59e0b}
+.aj-top{display:flex;justify-content:space-between;gap:8px;font-size:.8rem}
+.aj-val{font-weight:700;font-variant-numeric:tabular-nums;color:#38bdf8}
+.ajuste.cambiado .aj-val{color:#fbbf24}
+.ajuste input[type=range]{width:100%;margin:8px 0 4px;accent-color:#38bdf8}
+.aj-act{font-size:.7rem;color:#64748b;display:flex;justify-content:space-between}
+.acciones{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:12px}
+.msg{font-size:.8rem}.msg.ok{color:#34d399}.msg.err{color:#f87171}
+.confirm{margin-top:12px;background:#0f172a;border:1px solid #f59e0b;border-radius:12px;padding:12px}
+.confirm h3{font-size:.85rem;color:#fbbf24;margin-bottom:8px}
+.confirm ul{list-style:none;font-size:.8rem;margin-bottom:10px}
+.confirm li{padding:3px 0;font-variant-numeric:tabular-nums}
+.confirm .aviso{font-size:.75rem;color:#fca5a5;margin-bottom:10px}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>Proyecto S.A.D.I · Scope</h1>
+    <div class="status"><span class="dot" id="dot"></span><span id="statusText">Desconectado</span><a href="/wifi">WiFi</a></div>
+  </header>
+  <div class="falla" id="falla">⚠️ Falla de sensor DHT22 de la incubadora: actuadores apagados.</div>
+  <div class="toolbar" id="toolbar">
+    <div class="spacer"></div>
+    <button class="btn" id="btnPause">Pausar</button>
+    <button class="btn" id="btnClear">Limpiar</button>
+    <button class="btn primary" id="btnConnect">Desconectar</button>
+  </div>
+  <div class="scope-wrap">
+    <canvas id="scope"></canvas>
+    <div class="overlay" id="overlay">Conectando...</div>
+  </div>
+  <div class="stats" id="stats"></div>
+
+  <div class="panel">
+    <h2>Ajustes del sistema</h2>
+    <div class="sub">Mueve los deslizadores; nada cambia en la incubadora hasta que presionas <strong>Enviar datos</strong> y confirmas.</div>
+    <div class="ajustes" id="ajustes"><div class="msg">Cargando configuración...</div></div>
+    <div class="acciones">
+      <button class="btn" id="btnRevertir">Restablecer</button>
+      <button class="btn primary" id="btnEnviar">Enviar datos</button>
+      <span class="msg" id="msgAjustes"></span>
+    </div>
+    <div class="confirm" id="confirm" hidden>
+      <h3>¿Confirmas estos cambios?</h3>
+      <ul id="listaCambios"></ul>
+      <div class="aviso" id="avisoGanancias" hidden>⚠️ Cambiar Kp o Ti modifica la dinámica del lazo de temperatura y puede volverlo oscilatorio.</div>
+      <button class="btn warn" id="btnConfirmar">Confirmar envío</button>
+      <button class="btn" id="btnCancelar">Cancelar</button>
+    </div>
+  </div>
+</div>
+<script>
+const WS_URL='ws://'+(location.hostname||'192.168.4.1')+':81';
+const N=1200;               // muestras en pantalla (4 Hz -> 5 min)
+const RECONEXION_MS=3000;
+const CH=[
+  {k:'sp',   name:'Setpoint T',     u:' °C', color:'#fbbf24', on:true},
+  {k:'pv',   name:'Temperatura',    u:' °C', color:'#38bdf8', on:true},
+  {k:'sp2',  name:'Setpoint HR',    u:' %',  color:'#a78bfa', on:false},
+  {k:'pv2',  name:'Humedad',        u:' %',  color:'#FFA500', on:true},
+  {k:'err',  name:'Error T',        u:' °C', color:'#ef4444', on:true},
+  {k:'ctrl', name:'Salida PID T',   u:' %',  color:'#34d399', on:false},
+  {k:'rele', name:'Relé humedad',   u:'',    color:'#f472b6', on:false, fmt:v=>v>0?'ON':'OFF'}
+];
+const $=id=>document.getElementById(id);
+const canvas=$('scope'),ctx=canvas.getContext('2d'),overlay=$('overlay'),dot=$('dot'),statusText=$('statusText');
+const btnPause=$('btnPause'),btnConnect=$('btnConnect'),toolbar=$('toolbar'),stats=$('stats'),falla=$('falla');
+let head=0,count=0,paused=false,ws=null,manual=false,timer=null,dirty=true;
+
+CH.forEach(c=>{
+  c.buf=new Float32Array(N).fill(NaN);
+  const chip=document.createElement('div');chip.className='ch'+(c.on?'':' off');
+  chip.innerHTML='<span class="sw" style="background:'+c.color+'"></span>'+c.name;
+  chip.onclick=()=>{c.on=!c.on;chip.classList.toggle('off',!c.on);dirty=true;};
+  toolbar.insertBefore(chip,toolbar.querySelector('.spacer'));
+  const st=document.createElement('div');st.className='stat';
+  st.innerHTML='<div class="label">'+c.name+'</div><div class="value" style="color:'+c.color+'">—</div>';
+  stats.appendChild(st);c.val=st.querySelector('.value');
+});
+
+function setConn(on,txt){dot.classList.toggle('on',on);statusText.textContent=txt;overlay.classList.toggle('hidden',on);
+  if(!on)overlay.textContent=txt;btnConnect.textContent=on||!manual?'Desconectar':'Conectar';}
+
+function conectar(){
+  clearTimeout(timer);manual=false;
+  try{ws=new WebSocket(WS_URL);}catch(e){programar();return;}
+  setConn(false,'Conectando...');
+  ws.onopen=()=>setConn(true,'Conectado');
+  ws.onmessage=ev=>{let d;try{d=JSON.parse(ev.data);}catch(e){return;}agregar(d);};
+  ws.onclose=()=>{ws=null;setConn(false,manual?'Desconectado — presiona Conectar':'Sin conexión — reintentando...');if(!manual)programar();};
+  ws.onerror=()=>{if(ws)ws.close();};
+}
+function programar(){clearTimeout(timer);timer=setTimeout(conectar,RECONEXION_MS);}
+btnConnect.onclick=()=>{if(ws||!manual){manual=true;clearTimeout(timer);if(ws)ws.close();setConn(false,'Desconectado — presiona Conectar');}else conectar();};
+btnPause.onclick=()=>{paused=!paused;btnPause.textContent=paused?'Reanudar':'Pausar';};
+$('btnClear').onclick=()=>{CH.forEach(c=>c.buf.fill(NaN));head=0;count=0;dirty=true;};
+
+function agregar(d){
+  falla.classList.toggle('show',!!d.falla);
+  CH.forEach(c=>{const v=(typeof d[c.k]==='number')?d[c.k]:NaN;c.val.textContent=isNaN(v)?'—':(c.fmt?c.fmt(v):v.toFixed(2)+c.u);});
+  if(paused)return;
+  CH.forEach(c=>{const v=d[c.k];c.buf[head]=(typeof v==='number')?v:NaN;});
+  head=(head+1)%N;if(count<N)count++;dirty=true;
 }
 
-void Calculo_Humedad()
-{
-  Y0_Humedad[0] = Y0_Humedad[1] * a0_H1 + X0_Humedad[1] * b0_H1 + Offset_Humedad;
-  for (int i = 3; i > 0; i--) {
-    X0_Humedad[i] = X0_Humedad[i - 1];
-    Y0_Humedad[i] = Y0_Humedad[i - 1];
-  }
+function dibujar(){
+  requestAnimationFrame(dibujar);
+  const dpr=window.devicePixelRatio||1,w=canvas.clientWidth,h=canvas.clientHeight;
+  if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);dirty=true;}
+  if(!dirty)return;dirty=false;
+  ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+  let lo=Infinity,hi=-Infinity;
+  CH.forEach(c=>{if(!c.on)return;for(let i=0;i<count;i++){const v=c.buf[(head-count+i+N)%N];if(!isNaN(v)){if(v<lo)lo=v;if(v>hi)hi=v;}}});
+  if(lo===Infinity){lo=0;hi=50;}
+  if(hi-lo<2){const m=(hi+lo)/2;lo=m-1;hi=m+1;}
+  const pad=(hi-lo)*0.1;lo-=pad;hi+=pad;
+  const L=48,R=8,T=8,B=8,pw=w-L-R,ph=h-T-B;
+  const y=v=>T+(hi-v)/(hi-lo)*ph;
+  ctx.font='11px system-ui,sans-serif';ctx.fillStyle='#64748b';ctx.strokeStyle='#1e293b';ctx.lineWidth=1;
+  ctx.textAlign='right';ctx.textBaseline='middle';
+  for(let i=0;i<=5;i++){const v=lo+(hi-lo)*i/5,yy=Math.round(y(v))+.5;
+    ctx.beginPath();ctx.moveTo(L,yy);ctx.lineTo(w-R,yy);ctx.stroke();ctx.fillText(v.toFixed(1),L-6,yy);}
+  for(let i=0;i<=10;i++){const xx=Math.round(L+pw*i/10)+.5;ctx.beginPath();ctx.moveTo(xx,T);ctx.lineTo(xx,h-B);ctx.stroke();}
+  if(lo<0&&hi>0){ctx.strokeStyle='#334155';const y0=Math.round(y(0))+.5;ctx.beginPath();ctx.moveTo(L,y0);ctx.lineTo(w-R,y0);ctx.stroke();}
+  ctx.lineWidth=2;ctx.lineJoin='round';
+  CH.forEach(c=>{if(!c.on)return;ctx.strokeStyle=c.color;ctx.beginPath();let pen=false;
+    for(let i=0;i<count;i++){const v=c.buf[(head-count+i+N)%N];if(isNaN(v)){pen=false;continue;}
+      const xx=L+pw*(i+N-count)/(N-1),yy=y(v);if(pen)ctx.lineTo(xx,yy);else{ctx.moveTo(xx,yy);pen=true;}}
+    ctx.stroke();});
 }
+window.addEventListener('resize',()=>{dirty=true;});
 
-void Calculo_PID_Temperatura()
-{
-  Calculo_Temperatura();
-  X0_PID_Temperatura[0] = Setpoint - Point_Value_Temperatura_Incubadora;
-  Y0_PID_Temperatura[0] = Y0_PID_Temperatura[1] +
-                          X0_PID_Temperatura[0] * (Kpd + Kid + Kdd) -
-                          X0_PID_Temperatura[1] * (Kpd + 2 * Kdd) +
-                          X0_PID_Temperatura[2] * Kdd;
-  for (int i = 3; i > 0; i--) {
-    X0_PID_Temperatura[i] = X0_PID_Temperatura[i - 1];
-    Y0_PID_Temperatura[i] = Y0_PID_Temperatura[i - 1];
-  }
-}
+// ---------------- Ajustes del sistema ----------------
+const ajustesEl=$('ajustes'),msgEl=$('msgAjustes'),confirmEl=$('confirm'),listaEl=$('listaCambios'),
+      btnEnviar=$('btnEnviar'),btnConfirmar=$('btnConfirmar'),avisoG=$('avisoGanancias');
+let params=[],enviando=false;
+const decs=p=>{const s=String(p.step);return s.includes('.')?s.split('.')[1].length:0;};
+const fmtP=(p,v)=>v.toFixed(decs(p))+(p.u?' '+p.u:'');
+const nuevo=p=>parseFloat(p.input.value);
+const cambiado=p=>Math.abs(nuevo(p)-p.v)>p.step/2;
+function mensaje(t,c){msgEl.textContent=t;msgEl.className='msg'+(c?' '+c:'');}
 
-void Calculo_PID_Humedad()
-{
-  Calculo_Humedad();
-  X0_PID_Humedad[0] = Setpoint_Humedad - Point_Value_Humedad_Incubadora;
-  Y0_PID_Humedad[0] = Y0_PID_Humedad[1] +
-                      X0_PID_Humedad[0] * (Kpd + Kid + Kdd) -
-                      X0_PID_Humedad[1] * (Kpd + 2 * Kdd) +
-                      X0_PID_Humedad[2] * Kdd;
-  for (int i = 3; i > 0; i--) {
-    X0_PID_Humedad[i] = X0_PID_Humedad[i - 1];
-    Y0_PID_Humedad[i] = Y0_PID_Humedad[i - 1];
-  }
+function construir(){
+  ajustesEl.innerHTML='';
+  params.forEach(p=>{
+    const row=document.createElement('div');row.className='ajuste';
+    row.innerHTML='<div class="aj-top"><span></span><span class="aj-val"></span></div>'+
+      '<input type="range"><div class="aj-act"><span class="mn"></span><span class="ac"></span><span class="mx"></span></div>';
+    row.querySelector('span').textContent=p.n;
+    p.row=row;p.out=row.querySelector('.aj-val');p.act=row.querySelector('.ac');
+    p.input=row.querySelector('input');
+    p.input.min=p.min;p.input.max=p.max;p.input.step=p.step;p.input.value=p.v;
+    row.querySelector('.mn').textContent=fmtP(p,p.min);row.querySelector('.mx').textContent=fmtP(p,p.max);
+    p.input.oninput=()=>{pintar(p);confirmEl.hidden=true;};
+    pintar(p);ajustesEl.appendChild(row);
+  });
 }
+function pintar(p){p.out.textContent=fmtP(p,nuevo(p));p.act.textContent='actual: '+fmtP(p,p.v);p.row.classList.toggle('cambiado',cambiado(p));}
+function actualizar(lista){lista.forEach(n=>{const p=params.find(q=>q.k===n.k);if(p){p.v=n.v;p.input.value=n.v;pintar(p);}});}
 
-void Configuracion_PID(float Tau, float Retardo_sys, float Retardo_Sensor, float Gananica_Planta)
-{
-  const double Kp = (Tau * 0.6) / (Gananica_Planta * (Retardo_Sensor + Retardo_sys + Tiempo_de_Muestreo) * 2.0),
-               Ti = Tiempo_de_Subida_Sistema,
-               Td = 0.0;
-  Kid = (Kp * Tiempo_de_Muestreo) / Ti;
-  Kdd = (Kp * Td) / Tiempo_de_Muestreo;
-  Kpd = Kp;
+function cargarConfig(){
+  fetch('/config').then(r=>r.json()).then(d=>{params=d.params;construir();mensaje('');})
+  .catch(()=>{mensaje('No se pudo leer la configuración, reintentando...','err');setTimeout(cargarConfig,RECONEXION_MS);});
 }
+$('btnRevertir').onclick=()=>{params.forEach(p=>{p.input.value=p.v;pintar(p);});confirmEl.hidden=true;mensaje('');};
+btnEnviar.onclick=()=>{
+  const c=params.filter(cambiado);
+  if(c.length===0){mensaje('No hay cambios que enviar.');confirmEl.hidden=true;return;}
+  listaEl.innerHTML='';
+  c.forEach(p=>{const li=document.createElement('li');li.textContent=p.n+': '+fmtP(p,p.v)+' → '+fmtP(p,nuevo(p));listaEl.appendChild(li);});
+  avisoG.hidden=!c.some(p=>p.k==='kp'||p.k==='ti');
+  confirmEl.hidden=false;mensaje('');
+};
+$('btnCancelar').onclick=()=>{confirmEl.hidden=true;};
+btnConfirmar.onclick=()=>{
+  if(enviando)return;
+  const c=params.filter(cambiado);
+  if(c.length===0){confirmEl.hidden=true;return;}
+  enviando=true;btnConfirmar.disabled=btnEnviar.disabled=true;mensaje('Enviando...');
+  fetch('/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:c.map(p=>p.k+'='+encodeURIComponent(nuevo(p))).join('&')})
+  .then(r=>r.json()).then(d=>{
+    if(d.params)actualizar(d.params);
+    if(d.ok){confirmEl.hidden=true;mensaje('✅ Datos aplicados y guardados en el S.A.D.I.','ok');}
+    else mensaje('❌ '+(d.msg||'El S.A.D.I rechazó los datos.'),'err');
+  }).catch(()=>mensaje('❌ No hubo respuesta del S.A.D.I. No se aplicó ningún cambio.','err'))
+  .finally(()=>{enviando=false;btnConfirmar.disabled=btnEnviar.disabled=false;});
+};
+
+requestAnimationFrame(dibujar);
+conectar();
+cargarConfig();
+</script>
+</body>
+</html>)rawliteral";
 
 // ============================================================
 // WIFI, SERVIDOR WEB Y WEBSOCKET
@@ -208,8 +606,6 @@ const char* HOST_MDNS = "sadi";
 
 const char* RUTA_WIFI  = "/wifi";
 const char* RUTA_SCOPE = "/scope";
-const char* ARCHIVO_WIFI  = "/WIFI/Interfaz_WiFi.html";
-const char* ARCHIVO_SCOPE = "/Scope/Interfaz_Scope.html";
 
 DNSServer dnsServer;
 WebServer webServer(80);
@@ -221,18 +617,6 @@ unsigned long ultimoWS = 0;
 // ============================================================
 // UTILIDADES
 // ============================================================
-String tipoMime(const String& path) {
-    if (path.endsWith(".html")) return "text/html";
-    if (path.endsWith(".css"))  return "text/css";
-    if (path.endsWith(".js"))   return "application/javascript";
-    if (path.endsWith(".json")) return "application/json";
-    if (path.endsWith(".png"))  return "image/png";
-    if (path.endsWith(".webp")) return "image/webp";
-    if (path.endsWith(".svg"))  return "image/svg+xml";
-    if (path.endsWith(".ico"))  return "image/x-icon";
-    return "text/plain";
-}
-
 String escaparJson(const String& s) {
     String r;
     r.reserve(s.length() + 4);
@@ -245,23 +629,8 @@ String escaparJson(const String& s) {
     return r;
 }
 
-String numJson(float v) {
-    return isfinite(v) ? String(v, 2) : String("null");
-}
-
-bool enviarArchivo(String path) {
-    if (path.endsWith("/")) path += "index.html";
-    if (path.startsWith("/Proyecto_Incubadora")) path.remove(0, strlen("/Proyecto_Incubadora"));
-    if (path.startsWith("/data/")) path.remove(0, 5);
-
-    if (!LittleFS.exists(path)) return false;
-    File file = LittleFS.open(path, "r");
-    if (!file || file.isDirectory()) { if (file) file.close(); return false; }
-
-    webServer.sendHeader("Cache-Control", "no-cache");
-    webServer.streamFile(file, tipoMime(path));
-    file.close();
-    return true;
+String numJson(float v, unsigned int decimales = 2) {
+    return isfinite(v) ? String(v, decimales) : String("null");
 }
 
 void redirigir(const String& destino) {
@@ -269,22 +638,97 @@ void redirigir(const String& destino) {
     webServer.send(302, "text/plain", "");
 }
 
+void enviarPagina(const char* pagina) {
+    webServer.sendHeader("Cache-Control", "no-cache");
+    webServer.send(200, "text/html; charset=utf-8", pagina);
+}
+
+// ============================================================
+// PARÁMETROS: carga, guardado y API /config
+// ============================================================
+void Cargar_Parametros() {
+    preferences.begin("control", true);
+    for (auto &p : PARAMETROS) {
+        float v = preferences.getFloat(p.k, *p.valor);
+        *p.valor = isfinite(v) ? constrain(v, p.min, p.max) : constrain(*p.valor, p.min, p.max);
+    }
+    preferences.end();
+    if (Temperatura_Maxima_Seguridad < Setpoint + 0.5f)
+        Temperatura_Maxima_Seguridad = constrain(Setpoint + 2.5f, 35.0f, 45.0f);
+}
+
+void Guardar_Parametros() {
+    preferences.begin("control", false);
+    for (auto &p : PARAMETROS) preferences.putFloat(p.k, *p.valor);
+    preferences.end();
+}
+
+String jsonParametros() {
+    String j = "[";
+    for (size_t i = 0; i < N_PARAMETROS; i++) {
+        const Parametro &p = PARAMETROS[i];
+        if (i) j += ",";
+        j += "{\"k\":\"" + String(p.k) + "\",\"n\":\"" + escaparJson(p.nombre) + "\",\"u\":\"" + escaparJson(p.unidad) +
+             "\",\"min\":" + numJson(p.min, 3) + ",\"max\":" + numJson(p.max, 3) +
+             ",\"step\":" + numJson(p.paso, 3) + ",\"v\":" + numJson(*p.valor, 4) + "}";
+    }
+    return j + "]";
+}
+
+void responderConfig(bool ok, const String& msg) {
+    String j = "{\"ok\":" + String(ok ? "true" : "false");
+    if (msg.length()) j += ",\"msg\":\"" + escaparJson(msg) + "\"";
+    j += ",\"params\":" + jsonParametros() + "}";
+    webServer.sendHeader("Cache-Control", "no-cache");
+    webServer.send(ok ? 200 : 400, "application/json; charset=utf-8", j);
+}
+
+void manejarLeerConfig() { responderConfig(true, ""); }
+
+// Valida TODOS los valores antes de aplicar alguno: o se aplica todo o nada.
+void manejarGuardarConfig() {
+    float nuevos[N_PARAMETROS];
+    for (size_t i = 0; i < N_PARAMETROS; i++) {
+        const Parametro &p = PARAMETROS[i];
+        nuevos[i] = *p.valor;
+        if (!webServer.hasArg(p.k)) continue;
+
+        String s = webServer.arg(p.k);
+        char *fin = nullptr;
+        float v = strtof(s.c_str(), &fin);
+        if (s.length() == 0 || fin == s.c_str() || *fin != '\0' || !isfinite(v) ||
+            v < p.min - p.paso * 0.01f || v > p.max + p.paso * 0.01f) {
+            responderConfig(false, String(p.nombre) + ": valor fuera de rango (" + String(p.min, 3) + " a " + String(p.max, 3) + ").");
+            return;
+        }
+        nuevos[i] = constrain(v, p.min, p.max);
+    }
+
+    // Restricción cruzada: el corte de seguridad debe quedar por encima del setpoint.
+    auto nuevoValor = [&](const float *var) {
+        for (size_t i = 0; i < N_PARAMETROS; i++) if (PARAMETROS[i].valor == var) return nuevos[i];
+        return *var;
+    };
+    if (nuevoValor(&Temperatura_Maxima_Seguridad) < nuevoValor(&Setpoint) + 0.5f) {
+        responderConfig(false, "La temperatura máxima debe ser al menos 0.5 °C mayor que el setpoint de temperatura.");
+        return;
+    }
+
+    for (size_t i = 0; i < N_PARAMETROS; i++) *PARAMETROS[i].valor = nuevos[i];
+    Aplicar_Ganancias_PID(PID_Temperatura, Kp_Temperatura, Ti_Temperatura);
+    Guardar_Parametros();
+
+    Serial.printf("Config: SP=%.1f SPH=%.0f hist=%.1f Tmax=%.1f Kp=%.4f Ti=%.0f\n",
+                  Setpoint, Setpoint_Humedad, Histeresis_Humedad, Temperatura_Maxima_Seguridad, Kp_Temperatura, Ti_Temperatura);
+    responderConfig(true, "");
+}
+
 // ============================================================
 // FUNCIONES DEL SERVIDOR WEB
 // ============================================================
-void manejarRaiz() {
-    redirigir(Modo_Portal ? RUTA_WIFI : RUTA_SCOPE);
-}
-
-void manejarPaginaWifi() {
-    if (!enviarArchivo(ARCHIVO_WIFI))
-        webServer.send(404, "text/plain", "404: falta /WIFI/Interfaz_WiFi.html (ejecuta: pio run --target uploadfs)");
-}
-
-void manejarPaginaScope() {
-    if (!enviarArchivo(ARCHIVO_SCOPE))
-        webServer.send(404, "text/plain", "404: falta /Scope/Interfaz_Scope.html (ejecuta: pio run --target uploadfs)");
-}
+void manejarRaiz()         { redirigir(Modo_Portal ? RUTA_WIFI : RUTA_SCOPE); }
+void manejarPaginaWifi()   { enviarPagina(PAGINA_WIFI); }
+void manejarPaginaScope()  { enviarPagina(PAGINA_SCOPE); }
 
 // ---- Escaneo de redes ----
 String Redes_Cache = "[]";
@@ -306,17 +750,14 @@ String construirListaRedes(int n) {
 
 // Escaneo con reintento si falla o devuelve 0 redes
 int escanearRedes() {
-    WiFi.setSleep(false); // Desactiva el ahorro de energía para mejorar el escaneo
+    WiFi.setSleep(false);
     int n = WiFi.scanNetworks();
-    
-    // Si devuelve menos de 0 (error) o 0 (sin redes), reintentar
     if (n <= 0) {
         Serial.println("Escaneo fallido o vacío (codigo " + String(n) + "), reintentando...");
         WiFi.scanDelete();
         delay(500);
         n = WiFi.scanNetworks();
     }
-    
     Ultimo_Codigo_Scan = n;
     return n;
 }
@@ -328,25 +769,20 @@ void escaneoInicial() {
     WiFi.scanDelete();
 }
 
-// Cada pulsación de "Volver a escanear" reinicia el radio WiFi para evitar conflictos
 void manejarEscanear() {
-    bool eraPortal = Modo_Portal;
-    
-    // 1. Apagar el WiFi por completo para resetear el hardware
-    WiFi.mode(WIFI_OFF);
-    delay(1000);
-    
-    // 2. Poner en modo STA para escanear
-    WiFi.mode(WIFI_STA);
-    delay(100);
-
-    // 3. Escanear
-    int n = escanearRedes();
-    
-    // 4. Restaurar modo AP+STA si estábamos en el portal
-    if (eraPortal) {
+    int n;
+    if (Modo_Portal) {
+        // En el portal se reinicia el radio para evitar conflictos del escaneo en AP+STA
+        WiFi.mode(WIFI_OFF);
+        delay(1000);
+        WiFi.mode(WIFI_STA);
+        delay(100);
+        n = escanearRedes();
         WiFi.mode(WIFI_AP_STA);
         WiFi.softAP(AP_SSID);
+    } else {
+        // Conectado a una red: NO apagar el radio (se perdería la conexión)
+        n = escanearRedes();
     }
 
     if (n >= 0) Redes_Cache = construirListaRedes(n);
@@ -365,6 +801,10 @@ void manejarDiag() {
     t += "ultimo_escaneo=" + String(Ultimo_Codigo_Scan) + "  (>=0 redes, -2 fallo)\n";
     t += "redes=" + Redes_Cache + "\n";
     t += "heap_libre=" + String(ESP.getFreeHeap()) + "\n";
+    t += "pid_T: Kp=" + String(PID_Temperatura.Kpd, 5) + " Ki=" + String(PID_Temperatura.Kid, 6) +
+         " u_ff=" + String(PID_Temperatura.u_ff, 3) + " u=" + String(PID_Temperatura.u, 3) + "\n";
+    t += "humedad: SP=" + String(Setpoint_Humedad, 1) + " hist=±" + String(Histeresis_Humedad, 1) +
+         " rele=" + String(Rele_Humedad_Encendido ? "ON" : "OFF") + "\n";
     webServer.send(200, "text/plain; charset=utf-8", t);
 }
 
@@ -383,22 +823,19 @@ void manejarGuardar() {
     preferences.end();
 
     webServer.send(200, "text/plain; charset=utf-8", "✅ Red guardada. Reiniciando sistema...");
+    Apagar_Actuadores();
     delay(1000);
     ESP.restart();
 }
 
 // Redirige a la IP real del AP para evitar que el Portal Cautivo se trabe
 void manejarPortalCautivo() {
-    String url = "http://" + WiFi.softAPIP().toString() + RUTA_WIFI;
-    webServer.sendHeader("Location", url, true);
-    webServer.send(302, "text/plain", "");
+    redirigir("http://" + WiFi.softAPIP().toString() + RUTA_WIFI);
 }
 
 void manejarNoEncontrado() {
-    if (enviarArchivo(webServer.uri())) return;
-
     if (Modo_Portal) {
-        redirigir("http://" + WiFi.softAPIP().toString() + RUTA_WIFI);
+        manejarPortalCautivo();
         return;
     }
     webServer.send(404, "text/plain", "404: Archivo no encontrado");
@@ -407,12 +844,11 @@ void manejarNoEncontrado() {
 // ============================================================
 // FUNCIONES WEBSOCKET
 // ============================================================
+bool Falla_Sensor = true;
+
 void onWsEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
-    if (type == WStype_TEXT) {
-        String msg = String((char*)payload);
-        if (msg == "ping") {
-            wsServer.sendTXT(num, "pong");
-        }
+    if (type == WStype_TEXT && length == 4 && memcmp(payload, "ping", 4) == 0) {
+        wsServer.sendTXT(num, "pong");
     }
 }
 
@@ -429,11 +865,14 @@ void enviarDatosScope() {
     portEXIT_CRITICAL(&muxSensors);
 
     String json = "{";
-    json += "\"sp\":"   + numJson(Setpoint) + ",";
-    json += "\"pv\":"   + numJson(pv) + ",";
-    json += "\"err\":"  + numJson(Setpoint - pv) + ",";
-    json += "\"ctrl\":" + numJson(Y0_PID_Temperatura[0]) + ",";
-    json += "\"pv2\":"  + numJson(hum);
+    json += "\"sp\":"    + numJson(Setpoint) + ",";
+    json += "\"pv\":"    + numJson(pv) + ",";
+    json += "\"err\":"   + numJson(Setpoint - pv) + ",";
+    json += "\"ctrl\":"  + numJson(PID_Temperatura.u * 100.0f) + ",";
+    json += "\"sp2\":"   + numJson(Setpoint_Humedad) + ",";
+    json += "\"pv2\":"   + numJson(hum) + ",";
+    json += "\"rele\":"  + String(Rele_Humedad_Encendido ? 100 : 0) + ",";
+    json += "\"falla\":" + String(Falla_Sensor ? 1 : 0);
     json += "}";
 
     wsServer.broadcastTXT(json);
@@ -442,39 +881,74 @@ void enviarDatosScope() {
 unsigned long Tiempo_Actual, Tiempo_Anterior;
 
 // ============================================================
+// LAZO DE CONTROL (se ejecuta cada Tiempo_de_Muestreo)
+// ============================================================
+void Lazo_de_Control()
+{
+  float T_inc, H_inc, T_amb;
+  unsigned long t_inc, t_amb;
+  portENTER_CRITICAL(&muxSensors);
+  T_inc = Point_Value_Temperatura_Incubadora;
+  H_inc = Point_Value_Humedad_Incubadora;
+  T_amb = Point_Value_Temperatura_Ambiental;
+  t_inc = Ultima_Lectura_Incubadora_ms;
+  t_amb = Ultima_Lectura_Ambiental_ms;
+  portEXIT_CRITICAL(&muxSensors);
+
+  const unsigned long ahora = millis();
+  const bool incubadora_ok = !isnan(T_inc) && !isnan(H_inc) && (ahora - t_inc) < Limite_Sensor_Sin_Datos_ms;
+  const bool ambiente_ok   = !isnan(T_amb) && (ahora - t_amb) < Limite_Sensor_Sin_Datos_ms;
+
+  Falla_Sensor = !incubadora_ok;
+  if (!incubadora_ok) {
+    // Sin medición confiable no se puede cerrar el lazo: todo apagado y PID reiniciado.
+    Reiniciar_PID(PID_Temperatura);
+    Apagar_Actuadores();
+    return;
+  }
+
+  // Temperatura: PID + feed-forward sobre el foco (PWM)
+  FeedForward(T_amb, ambiente_ok);
+  Calculo_PID(PID_Temperatura, Setpoint, T_inc);
+  if (T_inc >= Temperatura_Maxima_Seguridad) PID_Temperatura.u = 0;
+  Controlar_Calentador_BTS7960(lroundf(PID_Temperatura.u * PWM_MAXIMO));
+
+  // Humedad: on/off con histéresis sobre el relé
+  Control_OnOff_Humedad(H_inc);
+}
+
+// ============================================================
 // SETUP Y LOOP PRINCIPAL
 // ============================================================
 void setup()
 {
   Serial.begin(115200);
-  Tiempo_Anterior = micros();
 
   pinMode(EN_Calentador, OUTPUT);
   pinMode(RPWM_Calentador, OUTPUT);
-  pinMode(IN2_Humedad, OUTPUT);
-  pinMode(Dosificador_de_Humedad_EN_A, OUTPUT);
+  pinMode(Rele_Humedad, OUTPUT);
   pinMode(IN4_Ventilador, OUTPUT);
   pinMode(Ventilador_EN_B, OUTPUT);
-  pinMode(Sensor_DHT22_Sistema, INPUT);
-  pinMode(Sensor_DHT22_Ambiental, INPUT);
 
-  digitalWrite(EN_Calentador, HIGH);     
-  digitalWrite(IN4_Ventilador, HIGH);    
+  Escribir_Rele_Humedad(false);
+  digitalWrite(EN_Calentador, HIGH);
+  digitalWrite(IN4_Ventilador, HIGH);
   digitalWrite(Ventilador_EN_B, HIGH);
-  digitalWrite(IN2_Humedad, LOW);
-  digitalWrite(Dosificador_de_Humedad_EN_A, LOW);
 
   dht1.begin();
   dht2.begin();
 
   ledcAttach(RPWM_Calentador, FREQ, RESOLUTION);
-  ledcAttach(Dosificador_de_Humedad_EN_A, FREQ, RESOLUTION);
+  Apagar_Actuadores();
 
-  Configuracion_PID(Tiempo_de_Subida_Sistema_Temperatura, Tiempo_de_Retardo_Sistema_Temperatura, Tiempo_de_Retardo_Sensor_Temperatura, K_Temperatura);
+  // Parámetros: valores por defecto -> sobrescritos por los guardados en flash
+  Kp_Temperatura = Kp_Sintonia(Tiempo_de_Subida_Sistema_Temperatura, Tiempo_de_Retardo_Sistema_Temperatura,
+                               Tiempo_de_Retardo_Sensor_Temperatura, K_Temperatura);
+  Cargar_Parametros();
+  Aplicar_Ganancias_PID(PID_Temperatura, Kp_Temperatura, Ti_Temperatura);
 
-  if (!LittleFS.begin(true)) {
-    Serial.println("LittleFS mount falló");
-  }
+  // Los sensores se leen desde el inicio (aunque el WiFi tarde en conectar)
+  xTaskCreatePinnedToCore(Lectura_de_sensores, "DHT", 4096, nullptr, 1, nullptr, 0);
 
   preferences.begin("wifi", false);
   Nombre_Wifi_Guardado = preferences.getString("ssid", "");
@@ -491,8 +965,10 @@ void setup()
   webServer.on("/escanear", HTTP_GET, manejarEscanear);
   webServer.on("/diag", HTTP_GET, manejarDiag);
   webServer.on("/guardar", HTTP_POST, manejarGuardar);
-  
-  // --- PORTAL CAUTIVO (Evita que las apps del sistema se queden trabadas) ---
+  webServer.on("/config", HTTP_GET, manejarLeerConfig);
+  webServer.on("/config", HTTP_POST, manejarGuardarConfig);
+
+  // --- PORTAL CAUTIVO ---
   webServer.on("/generate_204", HTTP_GET, manejarPortalCautivo);        // Android
   webServer.on("/hotspot-detect.html", HTTP_GET, manejarPortalCautivo); // Apple (iOS/Mac)
   webServer.on("/connecttest.txt", HTTP_GET, manejarPortalCautivo);     // Windows 10/11
@@ -503,9 +979,9 @@ void setup()
 
   // ====== CONEXIÓN WIFI ======
   WiFi.persistent(false);
-  WiFi.setAutoReconnect(false);
+  WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);
-  
+
   bool ok = false;
   if (Nombre_Wifi_Guardado != "") {
     Serial.println("Conectando a: " + Nombre_Wifi_Guardado);
@@ -525,6 +1001,7 @@ void setup()
   if (!ok) {
     Modo_Portal = true;
     WiFi_Conectado = false;
+    WiFi.setAutoReconnect(false);
     WiFi.disconnect(false, true);
     delay(200);
     WiFi.mode(WIFI_STA);
@@ -550,11 +1027,12 @@ void setup()
   Serial.println("Scope: http://" + ipActual.toString() + RUTA_SCOPE);
   Serial.println("(o con nombre: http://" + String(HOST_MDNS) + ".local" + RUTA_SCOPE + ")");
 
-  // ====== INICIO SERVIDORES, WEBSOCKET Y TAREAS ======
+  // ====== INICIO SERVIDORES Y WEBSOCKET ======
   webServer.begin();
   wsServer.onEvent(onWsEvent);
   wsServer.begin();
-  xTaskCreatePinnedToCore(Lectura_de_sensores, "DHT", 4096, nullptr, 1, nullptr, 0);
+
+  Tiempo_Anterior = micros();
 }
 
 void loop()
@@ -565,24 +1043,10 @@ void loop()
   wsServer.loop();
 
   Tiempo_Actual = micros();
-
-  if (Tiempo_Actual - Tiempo_Anterior >= Tiempo_de_Muestreo * 1000000)
+  if (Tiempo_Actual - Tiempo_Anterior >= (unsigned long)(Tiempo_de_Muestreo * 1000000))
   {
     Tiempo_Anterior = Tiempo_Actual;
-
-    FeedForward();
-
-    if (!isnan(Point_Value_Temperatura_Incubadora) && !isnan(Point_Value_Humedad_Incubadora))
-    {
-      Calculo_PID_Temperatura();
-      Calculo_PID_Humedad();
-
-      int Salida_Calentador = constrain((int)Y0_PID_Temperatura[0], 0, 255);
-      int Salida_Humedad = constrain((int)Y0_PID_Humedad[0], 0, 255);
-
-      Controlar_Calentador_BTS7960(Salida_Calentador);
-      Controlar_Humedificador_L298N(Salida_Humedad);
-    }
+    Lazo_de_Control();
   }
 
   enviarDatosScope();
