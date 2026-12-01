@@ -9,6 +9,8 @@
 #include <Preferences.h>
 #include <ESPmDNS.h>
 #include <WebSocketsServer.h>
+#include <LittleFS.h>
+#include <time.h>
 
 // ============================================================
 // PINES
@@ -261,6 +263,9 @@ select:focus,input:focus{border-color:#38bdf8}
 .log{font-size:.75rem;margin-bottom:12px}.log .ok{color:#34d399}.log .err{color:#f87171}
 .footnote{font-size:.7rem;color:#64748b;text-align:center}
 .footnote a{color:#38bdf8;text-decoration:none}
+.nav{display:flex;gap:8px;margin-bottom:14px}
+.nav a{flex:1;text-align:center;padding:10px 6px;border-radius:12px;background:#334155;color:#e2e8f0;text-decoration:none;font-size:.8rem;font-weight:700;white-space:nowrap}
+.nav a.act{background:#0284c7;color:#fff}
 </style>
 </head>
 <body>
@@ -269,6 +274,7 @@ select:focus,input:focus{border-color:#38bdf8}
     <h1>S.A.D.I</h1>
     <div class="status wait" id="status">SIN CONEXIÓN</div>
   </div>
+  <nav class="nav"><a href="/scope">📈 Scope</a><a href="/wifi" class="act">📶 WiFi</a><a href="/registro">📋 Registro</a></nav>
   <div class="welcome">
     <h2>Bienvenido al sistema incubador S.A.D.I</h2>
     <p>Sistema de incubación de <strong>control digital</strong>: PID de temperatura y control on/off de humedad.</p>
@@ -318,10 +324,13 @@ const statusEl=$('status'),selectEl=$('ssid'),passwordEl=$('password'),btnGuarda
 function log(msg,tipo){logEl.innerHTML='';const d=document.createElement('div');if(tipo)d.className=tipo;d.textContent=msg;logEl.appendChild(d);}
 function setStatus(t,c){statusEl.textContent=t;statusEl.className='status'+(c?' '+c:'');}
 let escaneando=false;
-function cargarRedes(){
+const enPortal=location.hostname==='192.168.4.1';
+// nuevo=false usa la lista guardada (no corta la red del portal); nuevo=true fuerza un escaneo real
+function cargarRedes(nuevo){
   if(escaneando)return;escaneando=true;
   selectEl.innerHTML='<option value="">Buscando redes...</option>';setStatus('ESCANEANDO','wait');
-  fetch('/escanear').then(r=>r.json()).then(data=>{
+  if(nuevo&&enPortal)log('⏳ Escaneando: la red SADI_Config se corta unos segundos, espera...');
+  fetch('/escanear'+(nuevo?'?nuevo=1':'')).then(r=>r.json()).then(data=>{
     selectEl.innerHTML='';
     const redes=Array.isArray(data)?data.filter((s,i,a)=>Boolean(s)&&a.indexOf(s)===i):[];
     if(redes.length===0){selectEl.innerHTML='<option value="">No se encontraron redes</option>';numRedesEl.textContent='0';
@@ -349,8 +358,11 @@ formEl.addEventListener('submit',e=>{
     btnGuardar.disabled=false;btnGuardar.textContent='Guardar y conectar';});
 });
 verPassBtn.addEventListener('click',()=>{const m=passwordEl.type==='password';passwordEl.type=m?'text':'password';verPassBtn.textContent=m?'OCULTAR':'VER';});
-btnEscanear.addEventListener('click',cargarRedes);
-window.addEventListener('load',()=>{modoAPEl.textContent='AP';cargarRedes();});
+btnEscanear.addEventListener('click',()=>cargarRedes(true));
+window.addEventListener('load',()=>{
+  modoAPEl.textContent=enPortal?'AP':'STA';
+  if(!enPortal)estadoModoEl.textContent='Conectado a una red (cambiar red)';
+  cargarRedes(false);});
 </script>
 </body>
 </html>)rawliteral";
@@ -369,7 +381,9 @@ body{background:#0f172a;color:#e2e8f0;font-family:"Segoe UI",system-ui,-apple-sy
 header{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;padding:12px 16px;background:#1e293b;border-radius:16px}
 header h1{font-size:1.1rem;color:#38bdf8;letter-spacing:.5px}
 .status{display:flex;align-items:center;gap:8px;font-size:.8rem;color:#94a3b8}
-.status a{color:#38bdf8;margin-left:12px;text-decoration:none}
+.nav{display:flex;gap:8px;flex-wrap:wrap}
+.nav a{padding:8px 14px;border-radius:10px;background:#334155;color:#e2e8f0;text-decoration:none;font-size:.8rem;font-weight:700;white-space:nowrap}
+.nav a:hover{background:#475569}.nav a.act{background:#0284c7;color:#fff}
 .dot{width:10px;height:10px;border-radius:50%;background:#ef4444;transition:.2s}
 .dot.on{background:#22c55e}
 .falla{display:none;background:#7f1d1d;color:#fecaca;border-radius:12px;padding:10px 14px;font-size:.85rem;font-weight:600}
@@ -416,7 +430,8 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
 <div class="app">
   <header>
     <h1>Proyecto S.A.D.I · Scope</h1>
-    <div class="status"><span class="dot" id="dot"></span><span id="statusText">Desconectado</span><a href="/wifi">WiFi</a></div>
+    <div class="status"><span class="dot" id="dot"></span><span id="statusText">Desconectado</span></div>
+    <nav class="nav"><a href="/scope" class="act">📈 Scope</a><a href="/wifi">📶 WiFi</a><a href="/registro">📋 Registro</a></nav>
   </header>
   <div class="falla" id="falla">⚠️ Falla de sensor DHT22 de la incubadora: actuadores apagados.</div>
   <div class="toolbar" id="toolbar">
@@ -594,6 +609,142 @@ cargarConfig();
 </body>
 </html>)rawliteral";
 
+const char PAGINA_REGISTRO[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>S.A.D.I · Registro</title>
+<link rel="icon" href="data:,">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0f172a;color:#e2e8f0;font-family:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;min-height:100vh;padding:16px;display:flex;justify-content:center}
+.app{width:100%;max-width:1200px;display:flex;flex-direction:column;gap:12px}
+header{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;padding:12px 16px;background:#1e293b;border-radius:16px}
+header h1{font-size:1.1rem;color:#38bdf8;letter-spacing:.5px}
+.nav{display:flex;gap:8px;flex-wrap:wrap}
+.nav a{padding:8px 14px;border-radius:10px;background:#334155;color:#e2e8f0;text-decoration:none;font-size:.8rem;font-weight:700;white-space:nowrap}
+.nav a:hover{background:#475569}.nav a.act{background:#0284c7;color:#fff}
+.panel{background:#1e293b;border-radius:16px;padding:14px 16px}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.btn{padding:8px 14px;border-radius:10px;border:none;background:#334155;color:#e2e8f0;font-size:.78rem;font-weight:600;cursor:pointer;text-decoration:none}
+.btn:hover{background:#475569}.btn.primary{background:#0284c7}.btn.danger{background:#b91c1c}
+#info{font-size:.78rem;color:#94a3b8;margin-top:10px}
+.wrap{max-height:65vh;overflow:auto;border-radius:10px}
+table{border-collapse:collapse;width:100%;font-size:.8rem;font-variant-numeric:tabular-nums}
+th,td{padding:7px 10px;border-bottom:1px solid #334155;text-align:left;white-space:nowrap}
+th{background:#0f172a;color:#94a3b8;position:sticky;top:0;font-weight:600}
+.ok{color:#34d399;font-weight:600}.warn{color:#fbbf24;font-weight:600}.err{color:#f87171;font-weight:600}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>Proyecto S.A.D.I · Registro</h1>
+    <nav class="nav"><a href="/scope">📈 Scope</a><a href="/wifi">📶 WiFi</a><a href="/registro" class="act">📋 Registro</a></nav>
+  </header>
+  <div class="panel">
+    <div class="bar">
+      <a class="btn primary" href="/download">⬇️ Descargar CSV</a>
+      <a class="btn" href="/download?ant=1">⬇️ CSV anterior</a>
+      <button class="btn" id="btnAct">🔄 Actualizar</button>
+      <button class="btn danger" id="btnBorrar">🗑️ Borrar registro</button>
+    </div>
+    <p id="info">Cargando...</p>
+  </div>
+  <div class="panel">
+    <div class="wrap">
+      <table>
+        <thead><tr><th>Fecha / tiempo</th><th>T inc (°C)</th><th>H inc (%)</th><th>T amb (°C)</th>
+          <th>SP T (°C)</th><th>Salida PID (%)</th><th>Relé</th><th>Estado</th></tr></thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const info=$('info'),tb=$('tbody'),btnBorrar=$('btnBorrar');
+function cargar(){
+  fetch('/api/data',{cache:'no-store'}).then(r=>r.text()).then(txt=>{
+    const lines=txt.split('\n').filter(l=>l.length>0);
+    tb.innerHTML='';
+    for(let i=lines.length-1;i>=0;i--){
+      const p=lines[i].split(',');if(p.length<8)continue;
+      const tr=document.createElement('tr');
+      p.slice(0,8).forEach((v,j)=>{const td=document.createElement('td');td.textContent=v||'—';
+        if(j===7)td.className=v==='OK'?'ok':(v==='FALLA_INC'||v==='AMBOS'?'err':'warn');tr.appendChild(td);});
+      tb.appendChild(tr);
+    }
+    info.textContent='Mostrando '+lines.length+' registros recientes (el CSV tiene el historial completo).';
+  }).catch(()=>{info.textContent='❌ No hubo respuesta del S.A.D.I.';});
+}
+// Borrado en dos pasos (confirm() no funciona en algunos navegadores de portal cautivo)
+let armado=null;
+btnBorrar.onclick=()=>{
+  if(!armado){btnBorrar.textContent='¿Seguro? Toca otra vez';armado=setTimeout(()=>{armado=null;btnBorrar.textContent='🗑️ Borrar registro';},4000);return;}
+  clearTimeout(armado);armado=null;btnBorrar.textContent='🗑️ Borrar registro';
+  fetch('/borrar',{method:'POST'}).then(cargar);
+};
+$('btnAct').onclick=cargar;
+cargar();setInterval(cargar,10000);
+</script>
+</body>
+</html>)rawliteral";
+
+// ============================================================
+// REGISTRO DE DATOS (LittleFS + últimas lecturas en RAM)
+// ============================================================
+const char* LOG_FILE     = "/registro.csv";
+const char* LOG_FILE_ANT = "/registro_ant.csv";
+const char* LOG_ENCABEZADO = "fecha,t_inc,h_inc,t_amb,sp_t,u_pid_pct,rele,estado";
+constexpr unsigned long Registro_Intervalo_ms = 10000;  // una fila cada 10 s
+constexpr unsigned long Registro_Flush_ms     = 60000;  // escribe a flash cada 60 s
+constexpr size_t Registro_Max_Bytes = 768 * 1024;       // al llenarse pasa a registro_ant.csv
+
+constexpr int REG_RAM = 300;
+constexpr int REG_LARGO = 96;
+char Registro_RAM[REG_RAM][REG_LARGO];
+int Registro_Head = 0, Registro_Count = 0;
+String Registro_Pendiente;
+bool fsOk = false;
+unsigned long Ultimo_Registro_ms = 0, Ultimo_Flush_ms = 0;
+
+void Crear_Archivo_Registro() {
+    File f = LittleFS.open(LOG_FILE, FILE_WRITE);
+    if (f) { f.println(LOG_ENCABEZADO); f.close(); }
+}
+
+void Flush_Registro(bool forzar = false) {
+    if (!forzar && millis() - Ultimo_Flush_ms < Registro_Flush_ms) return;
+    Ultimo_Flush_ms = millis();
+    if (!fsOk || Registro_Pendiente.length() == 0) return;
+
+    File f = LittleFS.open(LOG_FILE, FILE_READ);
+    size_t tam = f ? f.size() : 0;
+    if (f) f.close();
+    if (tam >= Registro_Max_Bytes) {
+        LittleFS.remove(LOG_FILE_ANT);
+        LittleFS.rename(LOG_FILE, LOG_FILE_ANT);
+        Crear_Archivo_Registro();
+    }
+
+    f = LittleFS.open(LOG_FILE, FILE_APPEND);
+    if (!f) { Serial.println("No se pudo abrir el registro."); return; }
+    f.print(Registro_Pendiente);
+    f.close();
+    Registro_Pendiente = "";
+}
+
+// Fecha real si ya hay hora por NTP (modo red); si no, segundos desde el arranque
+void Marca_Tiempo(char* buf, size_t n) {
+    struct tm t;
+    if (getLocalTime(&t, 0) && t.tm_year > 120) strftime(buf, n, "%Y-%m-%d %H:%M:%S", &t);
+    else snprintf(buf, n, "t=%lus", millis() / 1000UL);
+}
+
+String numCsv(float v, unsigned int dec = 1) { return isfinite(v) ? String(v, dec) : String(""); }
+
 // ============================================================
 // WIFI, SERVIDOR WEB Y WEBSOCKET
 // ============================================================
@@ -606,6 +757,7 @@ const char* HOST_MDNS = "sadi";
 
 const char* RUTA_WIFI  = "/wifi";
 const char* RUTA_SCOPE = "/scope";
+const char* RUTA_REGISTRO = "/registro";
 
 DNSServer dnsServer;
 WebServer webServer(80);
@@ -729,6 +881,44 @@ void manejarGuardarConfig() {
 void manejarRaiz()         { redirigir(Modo_Portal ? RUTA_WIFI : RUTA_SCOPE); }
 void manejarPaginaWifi()   { enviarPagina(PAGINA_WIFI); }
 void manejarPaginaScope()  { enviarPagina(PAGINA_SCOPE); }
+void manejarPaginaRegistro() { enviarPagina(PAGINA_REGISTRO); }
+
+// ---- Registro ----
+void manejarApiDatos() {
+    String out;
+    out.reserve(Registro_Count * 64 + 16);
+    const int inicio = (Registro_Count < REG_RAM) ? 0 : Registro_Head;
+    for (int i = 0; i < Registro_Count; i++) {
+        out += Registro_RAM[(inicio + i) % REG_RAM];
+        out += '\n';
+    }
+    webServer.sendHeader("Cache-Control", "no-cache");
+    webServer.send(200, "text/plain; charset=utf-8", out);
+}
+
+void manejarDescarga() {
+    Flush_Registro(true);
+    if (!fsOk) { webServer.send(503, "text/plain", "Sistema de archivos no disponible"); return; }
+    const bool anterior = webServer.hasArg("ant");
+    const char* ruta = anterior ? LOG_FILE_ANT : LOG_FILE;
+    File f = LittleFS.open(ruta, FILE_READ);
+    if (!f) { webServer.send(404, "text/plain; charset=utf-8", "Sin datos todavía."); return; }
+    webServer.sendHeader("Content-Disposition", String("attachment; filename=\"") +
+                         (anterior ? "sadi_registro_anterior.csv" : "sadi_registro.csv") + "\"");
+    webServer.streamFile(f, "text/csv");
+    f.close();
+}
+
+void manejarBorrar() {
+    Registro_Pendiente = "";
+    Registro_Count = Registro_Head = 0;
+    if (fsOk) {
+        LittleFS.remove(LOG_FILE);
+        LittleFS.remove(LOG_FILE_ANT);
+        Crear_Archivo_Registro();
+    }
+    webServer.send(200, "text/plain", "OK");
+}
 
 // ---- Escaneo de redes ----
 String Redes_Cache = "[]";
@@ -770,6 +960,12 @@ void escaneoInicial() {
 }
 
 void manejarEscanear() {
+    // Sin ?nuevo=1 se responde la última lista: en el portal un escaneo real apaga el AP
+    // unos segundos y el celular se desconecta al abrir la página.
+    if (!webServer.hasArg("nuevo") && Redes_Cache != "[]") {
+        webServer.send(200, "application/json", Redes_Cache);
+        return;
+    }
     int n;
     if (Modo_Portal) {
         // En el portal se reinicia el radio para evitar conflictos del escaneo en AP+STA
@@ -824,6 +1020,7 @@ void manejarGuardar() {
 
     webServer.send(200, "text/plain; charset=utf-8", "✅ Red guardada. Reiniciando sistema...");
     Apagar_Actuadores();
+    Flush_Registro(true);
     delay(1000);
     ESP.restart();
 }
@@ -917,6 +1114,38 @@ void Lazo_de_Control()
   Control_OnOff_Humedad(H_inc);
 }
 
+// Una fila de registro: lecturas, setpoint, salida del PID, relé y estado de los sensores
+void Registrar_Datos()
+{
+  float T_inc, H_inc, T_amb;
+  unsigned long t_amb;
+  portENTER_CRITICAL(&muxSensors);
+  T_inc = Point_Value_Temperatura_Incubadora;
+  H_inc = Point_Value_Humedad_Incubadora;
+  T_amb = Point_Value_Temperatura_Ambiental;
+  t_amb = Ultima_Lectura_Ambiental_ms;
+  portEXIT_CRITICAL(&muxSensors);
+
+  const bool ambiente_ok = !isnan(T_amb) && (millis() - t_amb) < Limite_Sensor_Sin_Datos_ms;
+  const char* estado = Falla_Sensor ? (ambiente_ok ? "FALLA_INC" : "AMBOS") : (ambiente_ok ? "OK" : "FALLA_AMB");
+
+  char fecha[24];
+  Marca_Tiempo(fecha, sizeof(fecha));
+  char *linea = Registro_RAM[Registro_Head];
+  snprintf(linea, REG_LARGO, "%s,%s,%s,%s,%.1f,%.1f,%s,%s",
+           fecha,
+           numCsv(Falla_Sensor ? NAN : T_inc).c_str(),
+           numCsv(Falla_Sensor ? NAN : H_inc).c_str(),
+           numCsv(ambiente_ok ? T_amb : NAN).c_str(),
+           Setpoint, PID_Temperatura.u * 100.0f,
+           Rele_Humedad_Encendido ? "ON" : "OFF", estado);
+
+  Registro_Pendiente += linea;
+  Registro_Pendiente += '\n';
+  Registro_Head = (Registro_Head + 1) % REG_RAM;
+  if (Registro_Count < REG_RAM) Registro_Count++;
+}
+
 // ============================================================
 // SETUP Y LOOP PRINCIPAL
 // ============================================================
@@ -947,6 +1176,12 @@ void setup()
   Cargar_Parametros();
   Aplicar_Ganancias_PID(PID_Temperatura, Kp_Temperatura, Ti_Temperatura);
 
+  // Registro de datos en flash
+  fsOk = LittleFS.begin(true);
+  if (!fsOk) Serial.println("Fallo al montar LittleFS: el registro solo queda en RAM.");
+  else if (!LittleFS.exists(LOG_FILE)) Crear_Archivo_Registro();
+  Registro_Pendiente.reserve(1024);
+
   // Los sensores se leen desde el inicio (aunque el WiFi tarde en conectar)
   xTaskCreatePinnedToCore(Lectura_de_sensores, "DHT", 4096, nullptr, 1, nullptr, 0);
 
@@ -962,6 +1197,10 @@ void setup()
   webServer.on("/", HTTP_GET, manejarRaiz);
   webServer.on(RUTA_WIFI, HTTP_GET, manejarPaginaWifi);
   webServer.on(RUTA_SCOPE, HTTP_GET, manejarPaginaScope);
+  webServer.on(RUTA_REGISTRO, HTTP_GET, manejarPaginaRegistro);
+  webServer.on("/api/data", HTTP_GET, manejarApiDatos);
+  webServer.on("/download", HTTP_GET, manejarDescarga);
+  webServer.on("/borrar", HTTP_POST, manejarBorrar);
   webServer.on("/escanear", HTTP_GET, manejarEscanear);
   webServer.on("/diag", HTTP_GET, manejarDiag);
   webServer.on("/guardar", HTTP_POST, manejarGuardar);
@@ -1014,6 +1253,7 @@ void setup()
   } else {
     Modo_Portal = false;
     WiFi_Conectado = true;
+    configTzTime("MST7", "pool.ntp.org", "time.nist.gov"); // hora de Culiacán (UTC-7, sin horario de verano)
     escaneoInicial();
   }
 
@@ -1025,6 +1265,7 @@ void setup()
   Serial.println("--- Links ---");
   Serial.println("WiFi : http://" + ipActual.toString() + RUTA_WIFI);
   Serial.println("Scope: http://" + ipActual.toString() + RUTA_SCOPE);
+  Serial.println("Registro: http://" + ipActual.toString() + RUTA_REGISTRO);
   Serial.println("(o con nombre: http://" + String(HOST_MDNS) + ".local" + RUTA_SCOPE + ")");
 
   // ====== INICIO SERVIDORES Y WEBSOCKET ======
@@ -1048,6 +1289,12 @@ void loop()
     Tiempo_Anterior = Tiempo_Actual;
     Lazo_de_Control();
   }
+
+  if (millis() - Ultimo_Registro_ms >= Registro_Intervalo_ms) {
+    Ultimo_Registro_ms = millis();
+    Registrar_Datos();
+  }
+  Flush_Registro();
 
   enviarDatosScope();
 }
