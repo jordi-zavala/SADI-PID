@@ -4,7 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>S.A.D.I · Scope</title>
-  <link rel="stylesheet" href="/Proyecto_Incubadora/data/Scope/Interfaz_Scope.css">
+  <link rel="stylesheet" href="/data/Scope/Interfaz_Scope.css">
+  <link rel="icon" href="data:,">
 </head>
 <body>
   <div class="app">
@@ -14,6 +15,7 @@
       <div class="status">
         <span class="dot" id="dot"></span>
         <span id="statusText">Desconectado</span>
+        <a href="/wifi" style="color:#38bdf8;margin-left:12px;text-decoration:none">WiFi</a>
       </div>
     </header>
 
@@ -57,6 +59,10 @@
       <div class="stat pv">
         <div class="label">Temperatura</div>
         <div class="value" id="valPV">—</div>
+      </div>
+      <div class="stat pv2">
+        <div class="label">Humedad</div>
+        <div class="value" id="valPV2">—</div>
       </div>
       <div class="stat err">
         <div class="label">Error</div>

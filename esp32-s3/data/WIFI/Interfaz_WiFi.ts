@@ -1,5 +1,5 @@
 // ============================================================
-// CONFIGURACIÓN WIFI — CleanTECH
+// CONFIGURACIÓN WIFI — S.A.D.I
 // ============================================================
 
 type LogTipo = 'ok' | 'err';
@@ -136,7 +136,7 @@ formEl.addEventListener('submit', (e: Event) => {
             }
         })
         .catch(() => {
-            log('❌ No hubo respuesta del robot. Intenta de nuevo.', 'err');
+            log('❌ No hubo respuesta del S.A.D.I. Intenta de nuevo.', 'err');
             setStatus('ERROR');
             btnGuardar.disabled = false;
             btnGuardar.textContent = 'Guardar y conectar';

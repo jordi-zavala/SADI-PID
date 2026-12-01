@@ -1,15 +1,6 @@
 // ============================================================
-// CONFIGURACIÓN WIFI — CleanTECH
+// CONFIGURACIÓN WIFI — S.A.D.I
 // ============================================================
-var __spreadArray = (this && this.__spreadArray) || function (to, from, pack) {
-    if (pack || arguments.length === 2) for (var i = 0, l = from.length, ar; i < l; i++) {
-        if (ar || !(i in from)) {
-            if (!ar) ar = Array.prototype.slice.call(from, 0, i);
-            ar[i] = from[i];
-        }
-    }
-    return to.concat(ar || Array.prototype.slice.call(from));
-};
 function byId(id) {
     var el = document.getElementById(id);
     if (!el) {
@@ -56,9 +47,12 @@ function cargarRedes() {
         .then(function (r) { return r.json(); })
         .then(function (data) {
         selectEl.innerHTML = '';
+        
+        // 🔥 CORRECCIÓN AQUÍ: Filtramos y quitamos duplicados de forma nativa
         var redes = Array.isArray(data)
-            ? __spreadArray([], new Set(data), true).filter(function (s) { return Boolean(s); })
+            ? data.filter(function (s, i, arr) { return Boolean(s) && arr.indexOf(s) === i; })
             : [];
+
         if (redes.length === 0) {
             selectEl.innerHTML = '<option value="">No se encontraron redes</option>';
             numRedesEl.textContent = '0';
@@ -128,7 +122,7 @@ formEl.addEventListener('submit', function (e) {
         }
     })
         .catch(function () {
-        log('❌ No hubo respuesta del robot. Intenta de nuevo.', 'err');
+        log('❌ No hubo respuesta del S.A.D.I. Intenta de nuevo.', 'err');
         setStatus('ERROR');
         btnGuardar.disabled = false;
         btnGuardar.textContent = 'Guardar y conectar';
