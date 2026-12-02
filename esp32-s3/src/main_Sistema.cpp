@@ -16,13 +16,14 @@
 // PINES
 // ============================================================
 #define TIPO_DHT DHT22
-#define EN_Calentador 5
-#define RPWM_Calentador 6
-#define Rele_Humedad 7            // IN del módulo relé del humidificador
-#define IN4_Ventilador 15
+// Todos en el header izquierdo (J1) del ESP32-S3-DevKitC-1, agrupados por módulo y sin pines de arranque (3, 46).
+#define EN_Calentador 4           // BTS7960 R_EN/L_EN
+#define RPWM_Calentador 5         // BTS7960 RPWM
+#define IN3_Ventilador 6          // Puente H ventilador IN3
+#define ENB_Ventilador 7          // Puente H ventilador ENB
+#define Rele_Humedad 15           // IN Señal del módulo relé del humidificador
 #define Sensor_DHT22_Sistema 16
 #define Sensor_DHT22_Ambiental 17
-#define Ventilador_EN_B 18
 
 // Nivel lógico que ENCIENDE el relé (muchos módulos son activos en bajo: cambia a false)
 constexpr bool Rele_Activo_En_Alto = true;
@@ -1269,13 +1270,13 @@ void setup()
   pinMode(EN_Calentador, OUTPUT);
   pinMode(RPWM_Calentador, OUTPUT);
   pinMode(Rele_Humedad, OUTPUT);
-  pinMode(IN4_Ventilador, OUTPUT);
-  pinMode(Ventilador_EN_B, OUTPUT);
+  pinMode(IN3_Ventilador, OUTPUT);
+  pinMode(ENB_Ventilador, OUTPUT);
 
   Escribir_Rele_Humedad(false);
   digitalWrite(EN_Calentador, HIGH);
-  digitalWrite(IN4_Ventilador, HIGH);
-  digitalWrite(Ventilador_EN_B, HIGH);
+  digitalWrite(IN3_Ventilador, HIGH);
+  digitalWrite(ENB_Ventilador, HIGH);
 
   dht1.begin();
   dht2.begin();
