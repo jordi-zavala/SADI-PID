@@ -1,5 +1,5 @@
 #include <Arduino.h>
-#include <math.h>
+#include <cmath>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <DHT.h>
@@ -11,6 +11,7 @@
 #include <WebSocketsServer.h>
 #include <LittleFS.h>
 #include <time.h>
+#include "logo_sadi.h"
 
 // ============================================================
 // PINES
@@ -42,8 +43,9 @@ constexpr int PWM_MAXIMO = (1 << RESOLUTION) - 1; // 255
 constexpr double Tiempo_de_Muestreo = 2;
 constexpr double Tiempo_de_Subida_Sistema_Temperatura = 172.0,
                  Tiempo_de_Retardo_Sistema_Temperatura = 4,
-                 Tiempo_de_Subida_Sensor_Temperatura = 26.38,
                  Tiempo_de_Retardo_Sensor_Temperatura = 4.2;
+// Dato identificado del sensor; hoy no entra en la sintonía, se conserva como referencia.
+[[maybe_unused]] constexpr double Tiempo_de_Subida_Sensor_Temperatura = 26.38;
 
 // Ganancia de la planta: °C por unidad de entrada normalizada (0 = apagado, 1 = PWM al 100 %).
 constexpr double K_Temperatura = 68.50;
@@ -175,7 +177,11 @@ void Lectura_de_sensores(void *)
 bool Rele_Humedad_Encendido = false;
 unsigned long Ultimo_Cambio_Rele_ms = 0;
 
+int PWM_Calentador_Actual = 0;   // duty realmente aplicado al foco (0..PWM_MAXIMO)
+
 void Controlar_Calentador_BTS7960(int velocidad) {
+  velocidad = constrain(velocidad, 0, PWM_MAXIMO);
+  PWM_Calentador_Actual = velocidad;
   ledcWrite(RPWM_Calentador, velocidad);
 }
 
@@ -221,99 +227,122 @@ const char PAGINA_WIFI[] PROGMEM = R"rawliteral(<!doctype html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>S.A.D.I · Conexión WiFi</title>
-<link rel="icon" href="data:,">
+<link rel="icon" type="image/png" href="/favicon.png">
 <style>
-*{margin:0;padding:0;box-sizing:border-box;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-body{background:#0f172a;color:#e2e8f0;min-height:100vh;display:flex;justify-content:center;align-items:flex-start;padding:16px}
-.phone{width:100%;max-width:380px;background:#1e293b;border-radius:24px;padding:20px;box-shadow:0 20px 40px rgba(0,0,0,.4)}
-.header{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
-.header h1{font-size:1.35rem;font-weight:700;color:#38bdf8;letter-spacing:.5px}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0f172a;color:#e2e8f0;font-family:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;min-height:100vh;padding:16px;display:flex;justify-content:center}
+.app{width:100%;max-width:1200px;display:flex;flex-direction:column;gap:12px}
+header{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;padding:12px 16px;background:#1e293b;border-radius:16px}
+header h1{font-size:1.1rem;color:#38bdf8;letter-spacing:.5px}
+.head-top{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.nav{display:flex;gap:8px;flex-wrap:wrap}
+.nav a{padding:8px 14px;border-radius:10px;background:#334155;color:#e2e8f0;text-decoration:none;font-size:.8rem;font-weight:700;white-space:nowrap}
+.nav a:hover{background:#475569}.nav a.act{background:#0284c7;color:#fff}
 .status{background:#ef4444;color:#fff;padding:4px 12px;border-radius:20px;font-size:.72rem;font-weight:600}
 .status.ok{background:#22c55e}.status.wait{background:#f59e0b}
-.welcome{background:#0f172a;border-left:4px solid #38bdf8;border-radius:16px;padding:16px;margin-bottom:14px}
+.grid{display:grid;gap:12px;grid-template-columns:1fr;grid-template-areas:"welcome" "estado" "form" "features"}
+@media(min-width:900px){.grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-areas:"welcome estado" "form features";align-items:start}}
+.box{background:#1e293b;border-radius:16px;padding:16px}
+.welcome{grid-area:welcome;border-left:4px solid #38bdf8}
+.logo-full{display:block;width:120px;height:120px;margin:4px auto 14px}
 .welcome h2{font-size:1rem;font-weight:700;color:#38bdf8;margin-bottom:8px;line-height:1.3}
-.welcome p{font-size:.8rem;color:#94a3b8;line-height:1.5}.welcome p strong{color:#e2e8f0}
-.info-box{background:#0f172a;border-radius:16px;padding:14px;display:flex;margin-bottom:14px;justify-content:space-between;align-items:center}
+.welcome p{font-size:.85rem;color:#94a3b8;line-height:1.5}.welcome p strong{color:#e2e8f0}
+.estado{grid-area:estado;display:flex;flex-direction:column;gap:10px}
+.info-box{display:flex;justify-content:space-between;align-items:center;background:#0f172a;border-radius:12px;padding:12px 14px}
 .info-box .left{font-size:.88rem;color:#94a3b8}
 .info-box .estado-texto{margin-top:4px;font-size:.78rem;color:#38bdf8;font-weight:600}
 .info-box .total{font-size:1.35rem;font-weight:700;color:#38bdf8}
-.cards{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:14px}
-.card{background:#0f172a;border-radius:14px;padding:12px 6px;text-align:center}
-.card .number{font-size:1rem;font-weight:700;color:#38bdf8;margin-bottom:2px}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.card{background:#0f172a;border-radius:12px;padding:12px 6px;text-align:center}
+.card .number{font-size:1rem;font-weight:700;color:#38bdf8;margin-bottom:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .card .number.small{font-size:.95rem;color:#34d399}
-.card .label{font-size:.9rem;color:#94a3b8}
-.panel{background:#0f172a;border-radius:16px;padding:14px;margin-bottom:14px;border:1px solid #1e293b}
-.panel-header{display:flex;justify-content:space-between;align-items:center;font-size:.85rem;font-weight:600;color:#38bdf8;margin-bottom:12px}
+.card .label{font-size:.8rem;color:#94a3b8}
+.form{grid-area:form}
+.panel-header{display:flex;justify-content:space-between;align-items:center;font-size:.95rem;font-weight:600;color:#38bdf8;margin-bottom:12px}
 .panel-header .badge{background:#334155;color:#94a3b8;padding:2px 8px;border-radius:12px;font-size:.72rem;font-weight:600}
-label.campo{display:block;font-size:.8rem;text-transform:uppercase;letter-spacing:.5px;color:#94a3b8;margin-top:6px;font-weight:600}
-select,input[type=password],input[type=text]{width:100%;padding:11px 12px;border-radius:10px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:.85rem;margin-bottom:12px;outline:none}
+label.campo{display:block;font-size:.75rem;text-transform:uppercase;letter-spacing:.5px;color:#94a3b8;margin:6px 0 4px;font-weight:600}
+select,input[type=password],input[type=text]{width:100%;padding:11px 12px;border-radius:10px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:.9rem;margin-bottom:12px;outline:none}
 select:focus,input:focus{border-color:#38bdf8}
 .fila-pass{position:relative}
 .ver-pass{position:absolute;right:10px;top:8px;background:none;border:none;color:#64748b;font-size:.7rem;font-weight:600;cursor:pointer;padding:6px}
-.btn-wp{width:100%;border:none;padding:12px;border-radius:12px;font-weight:700;font-size:.9rem;cursor:pointer;transition:.15s}
-.btn-wp.add{background:#0284c7;color:#fff;margin-bottom:8px}
-.btn-wp.ghost{background:#334155;color:#e2e8f0}
+.botones{display:flex;gap:10px;flex-wrap:wrap}
+.btn-wp{flex:1 1 180px;border:none;padding:12px;border-radius:12px;font-weight:700;font-size:.9rem;cursor:pointer;transition:.15s}
+.btn-wp.add{background:#0284c7;color:#fff}.btn-wp.add:hover{background:#0ea5e9}
+.btn-wp.ghost{background:#334155;color:#e2e8f0}.btn-wp.ghost:hover{background:#475569}
 .btn-wp:active{transform:scale(.97);opacity:.9}
-.btn-wp:disabled{background:#475569;opacity:.7}
-.features{background:#0f172a;border-radius:16px;padding:14px;margin-bottom:14px}
-.features h3{font-size:.85rem;font-weight:600;color:#38bdf8;margin-bottom:10px}
-.feature{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid #1e293b;font-size:.78rem;color:#94a3b8;line-height:1.4}
+.btn-wp:disabled{background:#475569;opacity:.7;cursor:default}
+.features{grid-area:features}
+.features h3{font-size:.95rem;font-weight:600;color:#38bdf8;margin-bottom:6px}
+.feature{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid #334155;font-size:.82rem;color:#94a3b8;line-height:1.4}
 .feature:last-child{border-bottom:none;padding-bottom:0}
-.feature .ico{font-size:1rem;line-height:1.2}
+.feature .ico{flex:0 0 1.6em;text-align:center;font-size:1rem;line-height:1.2}
 .feature strong{display:block;color:#e2e8f0}
-.log{font-size:.75rem;margin-bottom:12px}.log .ok{color:#34d399}.log .err{color:#f87171}
-.footnote{font-size:.7rem;color:#64748b;text-align:center}
+.log{font-size:.78rem;margin-bottom:12px;min-height:1em}.log .ok{color:#34d399}.log .err{color:#f87171}
+.footnote{font-size:.72rem;color:#64748b;text-align:center;padding:4px 0}
 .footnote a{color:#38bdf8;text-decoration:none}
-.nav{display:flex;gap:8px;margin-bottom:14px}
-.nav a{flex:1;text-align:center;padding:10px 6px;border-radius:12px;background:#334155;color:#e2e8f0;text-decoration:none;font-size:.8rem;font-weight:700;white-space:nowrap}
-.nav a.act{background:#0284c7;color:#fff}
+@media(max-width:640px){
+  body{padding:10px}
+  header{flex-direction:column;align-items:stretch;gap:10px}
+  .head-top{justify-content:space-between}
+  .nav a{flex:1;text-align:center;padding:10px 6px}
+}
+.marca{display:flex;align-items:center;gap:12px;margin:0}
+.marca img{height:40px;width:auto;display:block}
+.marca span{font-size:1rem;color:#94a3b8;font-weight:600;padding-left:12px;border-left:1px solid #334155;letter-spacing:.5px}
+@media(max-width:640px){.marca img{height:30px}.marca{gap:8px}.marca span{padding-left:8px;font-size:.9rem}}
 </style>
 </head>
 <body>
-<div class="phone">
-  <div class="header">
-    <h1>S.A.D.I</h1>
-    <div class="status wait" id="status">SIN CONEXIÓN</div>
-  </div>
-  <nav class="nav"><a href="/scope">📈 Scope</a><a href="/wifi" class="act">📶 WiFi</a><a href="/registro">📋 Registro</a></nav>
-  <div class="welcome">
-    <h2>Bienvenido al sistema incubador S.A.D.I</h2>
-    <p>Sistema de incubación de <strong>control digital</strong>: PID de temperatura y control on/off de humedad.</p>
-    <p style="margin-top:8px">Para comenzar, selecciona la red WiFi a la que se conectará el sistema incubador.</p>
-  </div>
-  <div class="info-box">
-    <div class="left">
-      <div>Paso: <strong>1 de 2</strong></div>
-      <div class="estado-texto" id="estadoModo">Modo configuración (AP)</div>
+<div class="app">
+  <header>
+    <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>WiFi</span></h1><div class="status wait" id="status">SIN CONEXIÓN</div></div>
+    <nav class="nav"><a href="/wifi" class="act">📶 WiFi</a><a href="/scope">📈 Scope</a><a href="/registro">📋 Registro</a></nav>
+  </header>
+  <div class="grid">
+    <div class="box welcome">
+      <img class="logo-full" src="/logo_completo.png" alt="Logo S.A.D.I" width="120" height="120">
+      <h2>Bienvenido al sistema incubador S.A.D.I</h2>
+      <p>Sistema de incubación de <strong>control digital</strong>: PID de temperatura y control on/off de humedad.</p>
+      <p style="margin-top:8px">Para comenzar, selecciona la red WiFi a la que se conectará el sistema incubador.</p>
     </div>
-    <div class="total">WiFi</div>
-  </div>
-  <div class="cards">
-    <div class="card"><div class="number" id="estadoRed">--</div><div class="label">Red</div></div>
-    <div class="card"><div class="number small" id="numRedes">0</div><div class="label">Redes</div></div>
-    <div class="card"><div class="number small" id="modoAP">AP</div><div class="label">Modo</div></div>
-  </div>
-  <div class="panel">
-    <div class="panel-header">Red WiFi <span class="badge">ESP32-S3</span></div>
-    <form id="configForm">
-      <label class="campo" for="ssid">Red disponible</label>
-      <select id="ssid" required><option value="">Buscando redes...</option></select>
-      <label class="campo" for="password">Contraseña</label>
-      <div class="fila-pass">
-        <input type="password" id="password" placeholder="••••••••  (vacío si la red es abierta)" autocomplete="off">
-        <button type="button" class="ver-pass" id="verPass">VER</button>
+    <div class="box estado">
+      <div class="info-box">
+        <div class="left">
+          <div>Paso: <strong>1 de 2</strong></div>
+          <div class="estado-texto" id="estadoModo">Modo configuración (AP)</div>
+        </div>
+        <div class="total">WiFi</div>
       </div>
-      <div class="log" id="log"></div>
-      <button type="submit" class="btn-wp add" id="btnGuardar">Guardar y conectar</button>
-      <button type="button" class="btn-wp ghost" id="btnEscanear">Volver a escanear</button>
-    </form>
-  </div>
-  <div class="features">
-    <h3>¿Qué hace el sistema S.A.D.I?</h3>
-    <div class="feature"><div class="ico">🌡️</div><div class="txt"><strong>Monitoreo de condiciones</strong>Seguimiento de la temperatura y humedad dentro de la incubadora.</div></div>
-    <div class="feature"><div class="ico">👁️</div><div class="txt"><strong>Seguimiento en tiempo real</strong>Gráfica en vivo (Scope) de temperatura, humedad, error, salida PID y estado del relé.</div></div>
-    <div class="feature"><div class="ico">📍</div><div class="txt"><strong>Control</strong>PID con feed-forward para el foco calentador y on/off con histéresis para el humidificador.</div></div>
-    <div class="feature"><div class="ico">⚠️</div><div class="txt"><strong>Aviso de fallas</strong>Si un sensor deja de responder, el sistema apaga los actuadores y lo indica en el Scope.</div></div>
+      <div class="cards">
+        <div class="card"><div class="number" id="estadoRed">--</div><div class="label">Red</div></div>
+        <div class="card"><div class="number small" id="numRedes">0</div><div class="label">Redes</div></div>
+        <div class="card"><div class="number small" id="modoAP">AP</div><div class="label">Modo</div></div>
+      </div>
+    </div>
+    <div class="box form">
+      <div class="panel-header">Red WiFi <span class="badge">ESP32-S3</span></div>
+      <form id="configForm">
+        <label class="campo" for="ssid">Red disponible</label>
+        <select id="ssid" required><option value="">Buscando redes...</option></select>
+        <label class="campo" for="password">Contraseña</label>
+        <div class="fila-pass">
+          <input type="password" id="password" placeholder="••••••••  (vacío si la red es abierta)" autocomplete="off">
+          <button type="button" class="ver-pass" id="verPass">VER</button>
+        </div>
+        <div class="log" id="log"></div>
+        <div class="botones">
+          <button type="submit" class="btn-wp add" id="btnGuardar">Guardar y conectar</button>
+          <button type="button" class="btn-wp ghost" id="btnEscanear">Volver a escanear</button>
+        </div>
+      </form>
+    </div>
+    <div class="box features">
+      <h3>¿Qué hace el sistema S.A.D.I?</h3>
+      <div class="feature"><div class="ico">🌡️</div><div class="txt"><strong>Monitoreo de condiciones</strong>Seguimiento de la temperatura y humedad dentro de la incubadora.</div></div>
+      <div class="feature"><div class="ico">👁️</div><div class="txt"><strong>Seguimiento en tiempo real</strong>Gráfica en vivo (Scope) de temperatura, humedad, error, salida PID y estado del relé.</div></div>
+      <div class="feature"><div class="ico">📍</div><div class="txt"><strong>Control</strong>PID con feed-forward para el foco calentador y on/off con histéresis para el humidificador.</div></div>
+      <div class="feature"><div class="ico">⚠️</div><div class="txt"><strong>Aviso de fallas</strong>Si un sensor deja de responder, el sistema apaga los actuadores y lo indica en el Scope.</div></div>
+    </div>
   </div>
   <div class="footnote">S.A.D.I · Instituto Tecnológico de Culiacán · Control Digital · <a href="/scope">Scope</a></div>
 </div>
@@ -387,7 +416,7 @@ const char PAGINA_SCOPE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>S.A.D.I · Scope</title>
-<link rel="icon" href="data:,">
+<link rel="icon" type="image/png" href="/favicon.png">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{background:#0f172a;color:#e2e8f0;font-family:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;min-height:100vh;padding:16px;display:flex;justify-content:center}
@@ -433,11 +462,17 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
 .aj-act{font-size:.7rem;color:#64748b;display:flex;justify-content:space-between}
 .acciones{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:12px}
 .msg{font-size:.8rem}.msg.ok{color:#34d399}.msg.err{color:#f87171}
-.confirm{margin-top:12px;background:#0f172a;border:1px solid #f59e0b;border-radius:12px;padding:12px}
-.confirm h3{font-size:.85rem;color:#fbbf24;margin-bottom:8px}
-.confirm ul{list-style:none;font-size:.8rem;margin-bottom:10px}
-.confirm li{padding:3px 0;font-variant-numeric:tabular-nums}
-.confirm .aviso{font-size:.75rem;color:#fca5a5;margin-bottom:10px}
+.confirm{position:fixed;inset:0;background:rgba(2,6,23,.7);display:flex;align-items:center;justify-content:center;z-index:10;padding:16px}
+.confirm[hidden]{display:none}
+.confirm-box{background:#1e293b;border:1px solid #f59e0b;border-radius:16px;padding:16px;width:100%;max-width:420px;max-height:90vh;overflow:auto;box-shadow:0 10px 40px rgba(0,0,0,.5)}
+.confirm h3{font-size:1rem;color:#fbbf24;margin-bottom:10px}
+.confirm ul{list-style:none;font-size:.85rem;margin-bottom:12px;background:#0f172a;border-radius:10px;padding:8px 12px}
+.confirm li{padding:4px 0;font-variant-numeric:tabular-nums;border-bottom:1px solid #1e293b}
+.confirm li:last-child{border-bottom:none}
+.confirm .aviso{font-size:.78rem;color:#fca5a5;margin-bottom:12px}
+.confirm-acc{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+.confirm .msg{margin-bottom:10px}
+.confirm .msg:empty{display:none}
 .aj-val{cursor:pointer;padding:2px 8px;border-radius:8px;background:#1e293b;border:1px dashed #334155}
 .aj-val:hover{border-color:#38bdf8}
 .pad-bg{position:fixed;inset:0;background:rgba(2,6,23,.7);display:flex;align-items:center;justify-content:center;z-index:10;padding:16px}
@@ -454,14 +489,25 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
 .pad-keys button:disabled{opacity:.3;cursor:default}
 .pad-keys .ok{background:#0284c7}.pad-keys .ok:hover{background:#0ea5e9}
 .pad-keys .cancel{background:#0f172a;border:1px solid #334155}
+@media(max-width:640px){
+  body{padding:10px}
+  header{flex-direction:column;align-items:stretch;gap:10px}
+  .head-top{justify-content:space-between}
+  .nav a{flex:1;text-align:center;padding:10px 6px}
+}
+.head-top{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.marca{display:flex;align-items:center;gap:12px;margin:0}
+.marca img{height:40px;width:auto;display:block}
+.marca span{font-size:1rem;color:#94a3b8;font-weight:600;padding-left:12px;border-left:1px solid #334155;letter-spacing:.5px}
+@media(max-width:640px){.marca img{height:30px}.marca{gap:8px}.marca span{padding-left:8px;font-size:.9rem}}
 </style>
 </head>
 <body>
 <div class="app">
   <header>
-    <h1>Proyecto S.A.D.I · Scope</h1>
-    <div class="status"><span class="dot" id="dot"></span><span id="statusText">Desconectado</span></div>
-    <nav class="nav"><a href="/scope" class="act">📈 Scope</a><a href="/wifi">📶 WiFi</a><a href="/registro">📋 Registro</a></nav>
+    <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>Scope</span></h1>
+    <div class="status"><span class="dot" id="dot"></span><span id="statusText">Desconectado</span></div></div>
+    <nav class="nav"><a href="/wifi">📶 WiFi</a><a href="/scope" class="act">📈 Scope</a><a href="/registro">📋 Registro</a></nav>
   </header>
   <div class="falla" id="falla">⚠️ Falla de sensor DHT22 de la incubadora: actuadores apagados.</div>
   <div class="toolbar" id="toolbar">
@@ -485,12 +531,17 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
       <button class="btn primary" id="btnEnviar">Enviar datos</button>
       <span class="msg" id="msgAjustes"></span>
     </div>
-    <div class="confirm" id="confirm" hidden>
-      <h3>¿Confirmas estos cambios?</h3>
-      <ul id="listaCambios"></ul>
-      <div class="aviso" id="avisoGanancias" hidden>⚠️ Cambiar Kp o Ti modifica la dinámica del lazo de temperatura y puede volverlo oscilatorio.</div>
-      <button class="btn warn" id="btnConfirmar">Confirmar envío</button>
+  </div>
+</div>
+<div class="confirm" id="confirm" hidden>
+  <div class="confirm-box" role="dialog" aria-modal="true">
+    <h3>¿Confirmas estos cambios?</h3>
+    <ul id="listaCambios"></ul>
+    <div class="aviso" id="avisoGanancias" hidden>⚠️ Cambiar Kp o Ti modifica la dinámica del lazo de temperatura y puede volverlo oscilatorio.</div>
+    <div class="msg" id="msgConfirm"></div>
+    <div class="confirm-acc">
       <button class="btn" id="btnCancelar">Cancelar</button>
+      <button class="btn warn" id="btnConfirmar">Confirmar envío</button>
     </div>
   </div>
 </div>
@@ -521,7 +572,8 @@ const CH=[
   {k:'pv2',  name:'Humedad',        u:' %',  color:'#FFA500', on:true},
   {k:'err',  name:'Error T',        u:' °C', color:'#ef4444', on:true},
   {k:'ctrl', name:'Salida PID T',   u:' %',  color:'#34d399', on:false},
-  {k:'rele', name:'Relé humedad',   u:'',    color:'#f472b6', on:false, fmt:v=>v>0?'ON':'OFF'}
+  {k:'foco', name:'Foco halógeno',  u:' %',  color:'#f97316', on:true, fmt:v=>v>0?v.toFixed(0)+' %':'OFF'},
+  {k:'rele', name:'Relé humedad',   u:'',    color:'#f472b6', on:true, fmt:v=>v>0?'ON':'OFF'}
 ];
 const $=id=>document.getElementById(id);
 const canvas=$('scope'),ctx=canvas.getContext('2d'),overlay=$('overlay'),dot=$('dot'),statusText=$('statusText');
@@ -599,7 +651,7 @@ const decs=p=>{const s=String(p.step);return s.includes('.')?s.split('.')[1].len
 const fmtP=(p,v)=>v.toFixed(decs(p))+(p.u?' '+p.u:'');
 const nuevo=p=>parseFloat(p.input.value);
 const cambiado=p=>Math.abs(nuevo(p)-p.v)>p.step/2;
-function mensaje(t,c){msgEl.textContent=t;msgEl.className='msg'+(c?' '+c:'');}
+function mensaje(t,c){[msgEl,$('msgConfirm')].forEach(e=>{e.textContent=t;e.className='msg'+(c?' '+c:'');});}
 
 function construir(){
   ajustesEl.innerHTML='';
@@ -679,7 +731,9 @@ btnEnviar.onclick=()=>{
   avisoG.hidden=!c.some(p=>p.k==='kp'||p.k==='ti');
   confirmEl.hidden=false;mensaje('');
 };
-$('btnCancelar').onclick=()=>{confirmEl.hidden=true;};
+$('btnCancelar').onclick=()=>{if(!enviando){confirmEl.hidden=true;mensaje('');}};
+confirmEl.addEventListener('click',e=>{if(e.target===confirmEl&&!enviando){confirmEl.hidden=true;mensaje('');}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!confirmEl.hidden&&!enviando){confirmEl.hidden=true;mensaje('');}});
 btnConfirmar.onclick=()=>{
   if(enviando)return;
   const c=params.filter(cambiado);
@@ -708,7 +762,7 @@ const char PAGINA_REGISTRO[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>S.A.D.I · Registro</title>
-<link rel="icon" href="data:,">
+<link rel="icon" type="image/png" href="/favicon.png">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{background:#0f172a;color:#e2e8f0;font-family:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;min-height:100vh;padding:16px;display:flex;justify-content:center}
@@ -728,13 +782,24 @@ table{border-collapse:collapse;width:100%;font-size:.8rem;font-variant-numeric:t
 th,td{padding:7px 10px;border-bottom:1px solid #334155;text-align:left;white-space:nowrap}
 th{background:#0f172a;color:#94a3b8;position:sticky;top:0;font-weight:600}
 .ok{color:#34d399;font-weight:600}.warn{color:#fbbf24;font-weight:600}.err{color:#f87171;font-weight:600}
+@media(max-width:640px){
+  body{padding:10px}
+  header{flex-direction:column;align-items:stretch;gap:10px}
+  .head-top{justify-content:space-between}
+  .nav a{flex:1;text-align:center;padding:10px 6px}
+}
+.head-top{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.marca{display:flex;align-items:center;gap:12px;margin:0}
+.marca img{height:40px;width:auto;display:block}
+.marca span{font-size:1rem;color:#94a3b8;font-weight:600;padding-left:12px;border-left:1px solid #334155;letter-spacing:.5px}
+@media(max-width:640px){.marca img{height:30px}.marca{gap:8px}.marca span{padding-left:8px;font-size:.9rem}}
 </style>
 </head>
 <body>
 <div class="app">
   <header>
-    <h1>Proyecto S.A.D.I · Registro</h1>
-    <nav class="nav"><a href="/scope">📈 Scope</a><a href="/wifi">📶 WiFi</a><a href="/registro" class="act">📋 Registro</a></nav>
+    <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>Registro</span></h1></div>
+    <nav class="nav"><a href="/wifi">📶 WiFi</a><a href="/scope">📈 Scope</a><a href="/registro" class="act">📋 Registro</a></nav>
   </header>
   <div class="panel">
     <div class="bar">
@@ -837,7 +902,7 @@ void Marca_Tiempo(char* buf, size_t n) {
     else snprintf(buf, n, "t=%lus", millis() / 1000UL);
 }
 
-String numCsv(float v, unsigned int dec = 1) { return isfinite(v) ? String(v, dec) : String(""); }
+String numCsv(float v, unsigned int dec = 1) { return std::isfinite(v) ? String(v, dec) : String(""); }
 
 // ============================================================
 // WIFI, SERVIDOR WEB Y WEBSOCKET
@@ -876,13 +941,21 @@ String escaparJson(const String& s) {
 }
 
 String numJson(float v, unsigned int decimales = 2) {
-    return isfinite(v) ? String(v, decimales) : String("null");
+    return std::isfinite(v) ? String(v, decimales) : String("null");
 }
 
 void redirigir(const String& destino) {
     webServer.sendHeader("Location", destino, true);
     webServer.send(302, "text/plain", "");
 }
+
+void enviarPng(const uint8_t* datos, size_t largo) {
+    webServer.sendHeader("Cache-Control", "max-age=86400");
+    webServer.send_P(200, "image/png", (PGM_P)datos, largo);
+}
+void manejarLogo()    { enviarPng(LOGO_SADI_PNG, LOGO_SADI_PNG_LEN); }
+void manejarLogoCompleto() { enviarPng(LOGO_SADI_COMPLETO_PNG, LOGO_SADI_COMPLETO_PNG_LEN); }
+void manejarFavicon() { enviarPng(FAVICON_SADI_PNG, FAVICON_SADI_PNG_LEN); }
 
 void enviarPagina(const char* pagina) {
     webServer.sendHeader("Cache-Control", "no-cache");
@@ -896,7 +969,7 @@ void Cargar_Parametros() {
     preferences.begin("control", true);
     for (auto &p : PARAMETROS) {
         float v = preferences.getFloat(p.k, *p.valor);
-        *p.valor = isfinite(v) ? constrain(v, p.min, p.max) : constrain(*p.valor, p.min, p.max);
+        *p.valor = std::isfinite(v) ? constrain(v, p.min, p.max) : constrain(*p.valor, p.min, p.max);
     }
     preferences.end();
     if (Temperatura_Maxima_Seguridad < Setpoint + 0.5f)
@@ -942,7 +1015,7 @@ void manejarGuardarConfig() {
         String s = webServer.arg(p.k);
         char *fin = nullptr;
         float v = strtof(s.c_str(), &fin);
-        if (s.length() == 0 || fin == s.c_str() || *fin != '\0' || !isfinite(v) ||
+        if (s.length() == 0 || fin == s.c_str() || *fin != '\0' || !std::isfinite(v) ||
             v < p.min - p.paso * 0.01f || v > p.max + p.paso * 0.01f) {
             responderConfig(false, String(p.nombre) + ": valor fuera de rango (" + String(p.min, 3) + " a " + String(p.max, 3) + ").");
             return;
@@ -1180,6 +1253,7 @@ void enviarDatosScope() {
     json += "\"ctrl\":"  + numJson(PID_Temperatura.u * 100.0f) + ",";
     json += "\"sp2\":"   + numJson(Setpoint_Humedad) + ",";
     json += "\"pv2\":"   + numJson(hum) + ",";
+    json += "\"foco\":"  + numJson(PWM_Calentador_Actual * 100.0f / PWM_MAXIMO) + ",";
     json += "\"rele\":"  + String(Rele_Humedad_Encendido ? 100 : 0) + ",";
     json += "\"falla\":" + String(Falla_Sensor ? 1 : 0);
     json += "}";
@@ -1312,6 +1386,10 @@ void setup()
   webServer.on(RUTA_WIFI, HTTP_GET, manejarPaginaWifi);
   webServer.on(RUTA_SCOPE, HTTP_GET, manejarPaginaScope);
   webServer.on(RUTA_REGISTRO, HTTP_GET, manejarPaginaRegistro);
+  webServer.on("/logo.png", HTTP_GET, manejarLogo);
+  webServer.on("/logo_completo.png", HTTP_GET, manejarLogoCompleto);
+  webServer.on("/favicon.png", HTTP_GET, manejarFavicon);
+  webServer.on("/favicon.ico", HTTP_GET, manejarFavicon);
   webServer.on("/api/data", HTTP_GET, manejarApiDatos);
   webServer.on("/download", HTTP_GET, manejarDescarga);
   webServer.on("/borrar", HTTP_POST, manejarBorrar);

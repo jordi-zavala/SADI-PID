@@ -244,8 +244,6 @@ El RGA (*Relative Gain Array*) de la matriz de ganancias 2×2 justifica en el re
   - un **modo manual (lazo abierto)** que fije el duty, necesario para identificar la planta con un escalón. Al volver a automático la transferencia debe ser *bumpless*: iniciar `u[k−1]` con el duty manual.
 - Agregar un botón para **descargar CSV** con tiempo, SP, PV, u y T_amb. Esos datos se pueden llevar a MATLAB para identificar el modelo y hacer las gráficas del reporte.
 
-Para probar la HMI sin la placa: `node esp32-s3/sim/servidor_simulado.js` y abrir http://localhost:8080/.
-
 ## 🟡 15. WiFi y calidad de código
 
 - En modo portal (`WIFI_AP_STA`), `manejarRaiz()` siempre redirige a la página de WiFi y el Serial imprime `IP: 0.0.0.0` ([`main.cpp:84`](../esp32-s3/src/main.cpp#L84)). La IP del portal es `WiFi.softAPIP()` (192.168.4.1).
