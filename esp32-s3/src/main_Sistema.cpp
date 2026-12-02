@@ -437,6 +437,22 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
 .confirm ul{list-style:none;font-size:.8rem;margin-bottom:10px}
 .confirm li{padding:3px 0;font-variant-numeric:tabular-nums}
 .confirm .aviso{font-size:.75rem;color:#fca5a5;margin-bottom:10px}
+.aj-val{cursor:pointer;padding:2px 8px;border-radius:8px;background:#1e293b;border:1px dashed #334155}
+.aj-val:hover{border-color:#38bdf8}
+.pad-bg{position:fixed;inset:0;background:rgba(2,6,23,.7);display:flex;align-items:center;justify-content:center;z-index:10;padding:16px}
+.pad-bg[hidden]{display:none}
+.pad{background:#1e293b;border-radius:16px;padding:14px;width:100%;max-width:300px;box-shadow:0 10px 40px rgba(0,0,0,.5)}
+.pad h3{font-size:.9rem;color:#38bdf8;margin-bottom:2px}
+.pad .rango{font-size:.7rem;color:#94a3b8;margin-bottom:8px}
+.pad-disp{background:#060b14;border-radius:10px;padding:10px 12px;font-size:1.6rem;font-weight:700;text-align:right;font-variant-numeric:tabular-nums;min-height:52px;color:#e2e8f0;border:1px solid #334155;overflow:hidden}
+.pad-disp.mal{border-color:#ef4444;color:#fca5a5}
+.pad-err{font-size:.72rem;color:#f87171;min-height:1.1em;margin:4px 0 6px}
+.pad-keys{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.pad-keys button{padding:14px 0;font-size:1.15rem;border-radius:10px;border:none;background:#334155;color:#e2e8f0;font-weight:600;cursor:pointer;touch-action:manipulation}
+.pad-keys button:hover{background:#475569}.pad-keys button:active{transform:scale(.95)}
+.pad-keys button:disabled{opacity:.3;cursor:default}
+.pad-keys .ok{background:#0284c7}.pad-keys .ok:hover{background:#0ea5e9}
+.pad-keys .cancel{background:#0f172a;border:1px solid #334155}
 </style>
 </head>
 <body>
@@ -461,7 +477,7 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
 
   <div class="panel">
     <h2>Ajustes del sistema</h2>
-    <div class="sub">Mueve los deslizadores; nada cambia en la incubadora hasta que presionas <strong>Enviar datos</strong> y confirmas.</div>
+    <div class="sub">Mueve los deslizadores o toca el valor para escribirlo con el teclado numérico; nada cambia en la incubadora hasta que presionas <strong>Enviar datos</strong> y confirmas.</div>
     <div class="ajustes" id="ajustes"><div class="msg">Cargando configuración...</div></div>
     <div class="acciones">
       <button class="btn" id="btnRevertir">Restablecer</button>
@@ -475,6 +491,22 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
       <button class="btn warn" id="btnConfirmar">Confirmar envío</button>
       <button class="btn" id="btnCancelar">Cancelar</button>
     </div>
+  </div>
+</div>
+<div class="pad-bg" id="padBg" hidden>
+  <div class="pad" role="dialog" aria-modal="true">
+    <h3 id="padTit"></h3>
+    <div class="rango" id="padRango"></div>
+    <div class="pad-disp" id="padDisp"></div>
+    <div class="pad-err" id="padErr"></div>
+    <div class="pad-keys" id="padKeys">
+      <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
+      <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
+      <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
+      <button data-k="-" id="padNeg">±</button><button data-k="0">0</button><button data-k="." id="padDot">.</button>
+      <button data-k="C">C</button><button data-k="B">⌫</button><button data-k="X" class="cancel">✕</button>
+    </div>
+    <div class="pad-keys" style="margin-top:8px;grid-template-columns:1fr"><button data-k="OK" class="ok">Aceptar</button></div>
   </div>
 </div>
 <script>
@@ -580,9 +612,56 @@ function construir(){
     p.input.min=p.min;p.input.max=p.max;p.input.step=p.step;p.input.value=p.v;
     row.querySelector('.mn').textContent=fmtP(p,p.min);row.querySelector('.mx').textContent=fmtP(p,p.max);
     p.input.oninput=()=>{pintar(p);confirmEl.hidden=true;};
+    p.out.title='Toca para escribir el valor';p.out.onclick=()=>abrirPad(p);
     pintar(p);ajustesEl.appendChild(row);
   });
 }
+// ---------------- Teclado numérico ----------------
+const padBg=$('padBg'),padDisp=$('padDisp'),padErr=$('padErr');
+let padP=null,padTxt='';
+function abrirPad(p){
+  padP=p;padTxt='';
+  $('padTit').textContent=p.n+(p.u?' ('+p.u+')':'');
+  $('padRango').textContent='Rango: '+fmtP(p,p.min)+' a '+fmtP(p,p.max)+' · paso '+p.step+' · actual '+fmtP(p,p.v);
+  $('padNeg').disabled=!(p.min<0);$('padDot').disabled=decs(p)===0;
+  padMostrar();padBg.hidden=false;
+}
+function cerrarPad(){padBg.hidden=true;padP=null;}
+function padMostrar(){
+  const p=padP;padDisp.textContent=padTxt===''?nuevo(p).toFixed(decs(p)):padTxt;
+  padDisp.style.color=padTxt===''?'#64748b':'';padErr.textContent='';padDisp.classList.remove('mal');
+}
+function padTecla(k){
+  const p=padP;if(!p)return;
+  if(k==='X'){cerrarPad();return;}
+  if(k==='OK'){
+    if(padTxt===''||padTxt==='-'||padTxt==='.'||padTxt==='-.'){cerrarPad();return;}
+    let v=parseFloat(padTxt);
+    if(isNaN(v)||v<p.min||v>p.max){padErr.textContent='Fuera de rango ('+fmtP(p,p.min)+' a '+fmtP(p,p.max)+')';padDisp.classList.add('mal');return;}
+    v=parseFloat((Math.round((v-p.min)/p.step)*p.step+p.min).toFixed(decs(p)));
+    v=Math.min(p.max,Math.max(p.min,v));
+    p.input.value=v;pintar(p);confirmEl.hidden=true;cerrarPad();return;
+  }
+  if(k==='C')padTxt='';
+  else if(k==='B')padTxt=padTxt.slice(0,-1);
+  else if(k==='-'){if(p.min<0)padTxt=padTxt.startsWith('-')?padTxt.slice(1):'-'+padTxt;}
+  else if(k==='.'){if(decs(p)>0&&!padTxt.includes('.'))padTxt=(padTxt===''||padTxt==='-'?padTxt+'0':padTxt)+'.';}
+  else if(/^[0-9]$/.test(k)){
+    const i=padTxt.indexOf('.');
+    if(i>=0&&padTxt.length-i-1>=decs(p))return;      // no más decimales que el paso
+    if(padTxt.replace(/[-.]/g,'').length>=8)return;
+    padTxt=(padTxt==='0'?'':padTxt==='-0'?'-':padTxt)+k;
+  }
+  padMostrar();
+}
+$('padBg').addEventListener('click',e=>{if(e.target===padBg){cerrarPad();return;}const b=e.target.closest('button[data-k]');if(b&&!b.disabled)padTecla(b.dataset.k);});
+document.addEventListener('keydown',e=>{
+  if(padBg.hidden)return;
+  const m={Enter:'OK',Escape:'X',Backspace:'B',Delete:'C',',':'.'};
+  const k=m[e.key]||e.key;
+  if(/^[0-9.\-]$/.test(k)||['OK','X','B','C'].includes(k)){e.preventDefault();padTecla(k);}
+});
+
 function pintar(p){p.out.textContent=fmtP(p,nuevo(p));p.act.textContent='actual: '+fmtP(p,p.v);p.row.classList.toggle('cambiado',cambiado(p));}
 function actualizar(lista){lista.forEach(n=>{const p=params.find(q=>q.k===n.k);if(p){p.v=n.v;p.input.value=n.v;pintar(p);}});}
 
