@@ -571,7 +571,9 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
 </div>
 <script>
 const WS_URL='ws://'+(location.hostname||'192.168.4.1')+':81';
-const N=1200;               // muestras en pantalla (4 Hz -> 5 min)
+const VENTANA=300;          // segundos visibles; lo más viejo que -300 s se descarta
+const N=1600;               // capacidad: historial (1 Hz) + vivo (4 Hz) dentro de la ventana
+const HUECO=3;              // s sin datos a partir de los que se corta la línea
 const RECONEXION_MS=3000;
 const CH=[
   {k:'sp',   name:'Setpoint T',     u:' °C', color:'#fbbf24', on:true, p:'sp'},
@@ -610,22 +612,40 @@ function conectar(){
   try{ws=new WebSocket(WS_URL);}catch(e){programar();return;}
   setConn(false,'Conectando...');
   ws.onopen=()=>setConn(true,'Conectado');
-  ws.onmessage=ev=>{let d;try{d=JSON.parse(ev.data);}catch(e){return;}agregar(d);};
+  ws.onmessage=ev=>{let d;try{d=JSON.parse(ev.data);}catch(e){return;}if(d.hist)cargarHistorial(d.hist);else agregar(d);};
   ws.onclose=()=>{ws=null;setConn(false,manual?'Desconectado — presiona Conectar':'Sin conexión — reintentando...');if(!manual)programar();};
   ws.onerror=()=>{if(ws)ws.close();};
 }
 function programar(){clearTimeout(timer);timer=setTimeout(conectar,RECONEXION_MS);}
 btnConnect.onclick=()=>{if(ws||!manual){manual=true;clearTimeout(timer);if(ws)ws.close();setConn(false,'Desconectado — presiona Conectar');}else conectar();};
 btnPause.onclick=()=>{paused=!paused;btnPause.textContent=paused?'Reanudar':'Pausar';};
-$('btnClear').onclick=()=>{CH.forEach(c=>c.buf.fill(NaN));tbuf.fill(NaN);head=0;count=0;dirty=true;};
+function vaciar(){CH.forEach(c=>c.buf.fill(NaN));tbuf.fill(NaN);head=0;count=0;dirty=true;}
+$('btnClear').onclick=vaciar;
+
+// Guarda una muestra con su hora t (s) y descarta las que ya quedaron antes de -VENTANA
+function empujar(d,t){
+  CH.forEach(c=>{const v=d[c.k];c.buf[head]=(typeof v==='number')?v:NaN;});
+  tbuf[head]=t;head=(head+1)%N;if(count<N)count++;
+  while(count&&tbuf[(head-count+N)%N]<t-VENTANA)count--;
+  dirty=true;
+}
 
 function agregar(d){
   falla.classList.toggle('show',!!d.falla);
   CH.forEach(c=>{const v=(typeof d[c.k]==='number')?d[c.k]:NaN;c.val.textContent=isNaN(v)?'—':(c.fmt?c.fmt(v):v.toFixed(2)+c.u);});
   if(paused)return;
-  CH.forEach(c=>{const v=d[c.k];c.buf[head]=(typeof v==='number')?v:NaN;});
-  tbuf[head]=performance.now()/1000;
-  head=(head+1)%N;if(count<N)count++;dirty=true;
+  empujar(d,performance.now()/1000);
+}
+
+// Historial que manda el S.A.D.I al conectar (últimos 300 s, la fila más reciente al final)
+function cargarHistorial(h){
+  if(paused||!h.d||!h.d.length)return;
+  vaciar();
+  const ahora=performance.now()/1000,n=h.d.length;
+  h.d.forEach((fila,i)=>{
+    const d={};h.k.forEach((k,j)=>{d[k]=fila[j];});
+    empujar(d,ahora-h.age/1000-(n-1-i)*h.dt/1000);
+  });
 }
 
 function dibujar(){
@@ -634,8 +654,10 @@ function dibujar(){
   if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);dirty=true;}
   if(!dirty)return;dirty=false;
   ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+  // Referencia de tiempo: la muestra más reciente (0 s); se dibuja de -VENTANA a 0
+  const tRef=count?tbuf[(head-1+N)%N]:0,tMin=tRef-VENTANA;
   let lo=Infinity,hi=-Infinity;
-  CH.forEach(c=>{if(!c.on)return;for(let i=0;i<count;i++){const v=c.buf[(head-count+i+N)%N];if(!isNaN(v)){if(v<lo)lo=v;if(v>hi)hi=v;}}});
+  CH.forEach(c=>{if(!c.on)return;for(let i=0;i<count;i++){const k=(head-count+i+N)%N;if(tbuf[k]<tMin)continue;const v=c.buf[k];if(!isNaN(v)){if(v<lo)lo=v;if(v>hi)hi=v;}}});
   if(lo===Infinity){lo=0;hi=50;}
   if(hi-lo<2){const m=(hi+lo)/2;lo=m-1;hi=m+1;}
   const pad=(hi-lo)*0.1;lo-=pad;hi+=pad;
@@ -647,22 +669,20 @@ function dibujar(){
     ctx.beginPath();ctx.moveTo(L,yy);ctx.lineTo(w-R,yy);ctx.stroke();ctx.fillText(v.toFixed(1),L-6,yy);}
   for(let i=0;i<=10;i++){const xx=Math.round(L+pw*i/10)+.5;ctx.beginPath();ctx.moveTo(xx,T);ctx.lineTo(xx,h-B);ctx.stroke();}
   // Eje X: segundos respecto a la muestra más reciente (0 s = ahora)
-  const tUlt=count?tbuf[(head-1+N)%N]:NaN;
-  const dtMed=count>1?(tUlt-tbuf[(head-count+N)%N])/(count-1):0.25;
-  ctx.textAlign='center';ctx.textBaseline='top';ctx.fillStyle='#64748b';
+  ctx.textBaseline='top';ctx.fillStyle='#64748b';
   for(let i=0;i<=10;i++){
-    const k=Math.round((N-1)*i/10),atras=N-1-k;          // muestras antes de la última
-    let t=atras<count?tbuf[(head-1-atras+N*2)%N]-tUlt:NaN;
-    if(isNaN(t))t=-atras*dtMed;                            // sin datos aún: estima con el periodo medio
     const xx=L+pw*i/10;ctx.textAlign=i===0?'left':i===10?'right':'center';
-    ctx.fillText((t<=-0.5?Math.round(t):0)+' s',xx,h-B+6);
+    ctx.fillText((i<10?-VENTANA*(10-i)/10:0)+' s',xx,h-B+6);
   }
+  const xT=t=>L+pw*(t-tMin)/VENTANA;
   ctx.textAlign='right';ctx.textBaseline='middle';
   if(lo<0&&hi>0){ctx.strokeStyle='#334155';const y0=Math.round(y(0))+.5;ctx.beginPath();ctx.moveTo(L,y0);ctx.lineTo(w-R,y0);ctx.stroke();}
   ctx.lineWidth=2;ctx.lineJoin='round';
-  CH.forEach(c=>{if(!c.on)return;ctx.strokeStyle=c.color;ctx.beginPath();let pen=false;
-    for(let i=0;i<count;i++){const v=c.buf[(head-count+i+N)%N];if(isNaN(v)){pen=false;continue;}
-      const xx=L+pw*(i+N-count)/(N-1),yy=y(v);if(pen)ctx.lineTo(xx,yy);else{ctx.moveTo(xx,yy);pen=true;}}
+  CH.forEach(c=>{if(!c.on)return;ctx.strokeStyle=c.color;ctx.beginPath();let pen=false,tPrev=NaN;
+    for(let i=0;i<count;i++){const k=(head-count+i+N)%N,t=tbuf[k],v=c.buf[k];
+      if(t<tMin||isNaN(v)){pen=false;continue;}
+      if(t-tPrev>HUECO)pen=false;tPrev=t;                  // hueco sin datos: no unir con línea
+      const xx=xT(t),yy=y(v);if(pen)ctx.lineTo(xx,yy);else{ctx.moveTo(xx,yy);pen=true;}}
     ctx.stroke();});
 }
 window.addEventListener('resize',()=>{dirty=true;});
@@ -1256,8 +1276,37 @@ void manejarNoEncontrado() {
 bool Falla_Sensor = true;
 bool Sobretemperatura = false;   // T_inc >= Temperatura_Maxima_Seguridad: foco forzado a 0
 
+// Historial del scope: últimos 300 s a 1 muestra/s. Se envía a cada cliente al conectarse,
+// así la gráfica se reconstruye al volver a /scope desde otra pestaña de la interfaz.
+constexpr int SCOPE_CANALES = 8;
+const char* const SCOPE_CLAVES[SCOPE_CANALES] = {"sp", "pv", "err", "ctrl", "sp2", "pv2", "foco", "rele"};
+constexpr int HIST_N = 300;
+constexpr unsigned long HIST_DT_MS = 1000;
+float Historial_Scope[HIST_N][SCOPE_CANALES];
+int Hist_Head = 0, Hist_Count = 0;
+unsigned long Ultima_Hist_ms = 0;
+
+void enviarHistorialScope(uint8_t num) {
+    String j;
+    j.reserve(Hist_Count * 48 + 160);
+    j = "{\"hist\":{\"dt\":" + String(HIST_DT_MS) + ",\"age\":" + String(millis() - Ultima_Hist_ms) + ",\"k\":[";
+    for (int c = 0; c < SCOPE_CANALES; c++) { if (c) j += ","; j += "\""; j += SCOPE_CLAVES[c]; j += "\""; }
+    j += "],\"d\":[";
+    for (int i = 0; i < Hist_Count; i++) {
+        const float *m = Historial_Scope[(Hist_Head - Hist_Count + i + HIST_N) % HIST_N];
+        if (i) j += ",";
+        j += "[";
+        for (int c = 0; c < SCOPE_CANALES; c++) { if (c) j += ","; j += numJson(m[c]); }
+        j += "]";
+    }
+    j += "]}}";
+    wsServer.sendTXT(num, j);
+}
+
 void onWsEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
-    if (type == WStype_TEXT && length == 4 && memcmp(payload, "ping", 4) == 0) {
+    if (type == WStype_CONNECTED) {
+        enviarHistorialScope(num);
+    } else if (type == WStype_TEXT && length == 4 && memcmp(payload, "ping", 4) == 0) {
         wsServer.sendTXT(num, "pong");
     }
 }
@@ -1266,23 +1315,33 @@ void enviarDatosScope() {
     if (millis() - ultimoWS < 250) return;
     ultimoWS = millis();
 
-    if (wsServer.connectedClients() == 0) return;
-
     float pv, hum;
     portENTER_CRITICAL(&muxSensors);
     pv  = Point_Value_Temperatura_Incubadora;
     hum = Point_Value_Humedad_Incubadora;
     portEXIT_CRITICAL(&muxSensors);
+    if (Falla_Sensor) pv = hum = NAN;
+
+    const float m[SCOPE_CANALES] = {
+        Setpoint, pv, Setpoint - pv, PID_Temperatura.u * 100.0f,
+        Setpoint_Humedad, hum, PWM_Calentador_Actual * 100.0f / PWM_MAXIMO,
+        Rele_Humedad_Encendido ? 100.0f : 0.0f
+    };
+
+    // El historial se llena siempre, aunque nadie esté mirando el scope
+    if (Hist_Count == 0 || millis() - Ultima_Hist_ms >= HIST_DT_MS) {
+        Ultima_Hist_ms = millis();
+        memcpy(Historial_Scope[Hist_Head], m, sizeof(m));
+        Hist_Head = (Hist_Head + 1) % HIST_N;
+        if (Hist_Count < HIST_N) Hist_Count++;
+    }
+
+    if (wsServer.connectedClients() == 0) return;
 
     String json = "{";
-    json += "\"sp\":"    + numJson(Setpoint) + ",";
-    json += "\"pv\":"    + numJson(pv) + ",";
-    json += "\"err\":"   + numJson(Setpoint - pv) + ",";
-    json += "\"ctrl\":"  + numJson(PID_Temperatura.u * 100.0f) + ",";
-    json += "\"sp2\":"   + numJson(Setpoint_Humedad) + ",";
-    json += "\"pv2\":"   + numJson(hum) + ",";
-    json += "\"foco\":"  + numJson(PWM_Calentador_Actual * 100.0f / PWM_MAXIMO) + ",";
-    json += "\"rele\":"  + String(Rele_Humedad_Encendido ? 100 : 0) + ",";
+    for (int c = 0; c < SCOPE_CANALES; c++) {
+        json += "\""; json += SCOPE_CLAVES[c]; json += "\":"; json += numJson(m[c]); json += ",";
+    }
     json += "\"falla\":" + String(Falla_Sensor ? 1 : 0);
     json += "}";
 
@@ -1444,7 +1503,6 @@ void setup()
   webServer.on("/guardar", HTTP_POST, manejarGuardar);
   webServer.on("/config", HTTP_GET, manejarLeerConfig);
   webServer.on("/config", HTTP_POST, manejarGuardarConfig);
-
   // --- PORTAL CAUTIVO ---
   webServer.on("/generate_204", HTTP_GET, manejarPortalCautivo);        // Android
   webServer.on("/hotspot-detect.html", HTTP_GET, manejarPortalCautivo); // Apple (iOS/Mac)
