@@ -241,13 +241,17 @@ header h1{font-size:1.1rem;color:#38bdf8;letter-spacing:.5px}
 .status{background:#ef4444;color:#fff;padding:4px 12px;border-radius:20px;font-size:.72rem;font-weight:600}
 .status.ok{background:#22c55e}.status.wait{background:#f59e0b}
 .grid{display:grid;gap:12px;grid-template-columns:1fr;grid-template-areas:"welcome" "estado" "form" "features"}
-@media(min-width:900px){.grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-areas:"welcome estado" "form features";align-items:start}}
+@media(min-width:900px){.grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-areas:"welcome estado" "form features";align-items:stretch}}
 .box{background:#1e293b;border-radius:16px;padding:16px}
 .welcome{grid-area:welcome;border-left:4px solid #38bdf8}
-.logo-full{display:block;width:120px;height:120px;margin:4px auto 14px}
+.logo-full{display:block;width:160px;height:160px;margin:4px auto 14px}
+.welcome .nombre-completo{font-size:.95rem;color:#e2e8f0;margin-bottom:8px;line-height:1.4}
+.welcome .nombre-completo strong{color:#38bdf8}
 .welcome h2{font-size:1rem;font-weight:700;color:#38bdf8;margin-bottom:8px;line-height:1.3}
 .welcome p{font-size:.85rem;color:#94a3b8;line-height:1.5}.welcome p strong{color:#e2e8f0}
 .estado{grid-area:estado;display:flex;flex-direction:column;gap:10px}
+.animales{flex:1;display:flex;align-items:center;justify-content:center;padding:8px 0 0;min-height:90px}
+.animales img{display:block;width:335px;max-width:100%;height:auto}
 .info-box{display:flex;justify-content:space-between;align-items:center;background:#0f172a;border-radius:12px;padding:12px 14px}
 .info-box .left{font-size:.88rem;color:#94a3b8}
 .info-box .estado-texto{margin-top:4px;font-size:.78rem;color:#38bdf8;font-weight:600}
@@ -300,9 +304,10 @@ select:focus,input:focus{border-color:#38bdf8}
   </header>
   <div class="grid">
     <div class="box welcome">
-      <img class="logo-full" src="/logo_completo.png" alt="Logo S.A.D.I" width="120" height="120">
+      <img class="logo-full" src="/logo_completo.png" alt="Logo S.A.D.I · Sistema Adaptativo de Incubación" width="160" height="160">
       <h2>Bienvenido al sistema incubador S.A.D.I</h2>
-      <p>Sistema de incubación de <strong>control digital</strong>: PID de temperatura y control on/off de humedad.</p>
+      <p class="nombre-completo"><strong>S</strong>istema <strong>A</strong>daptativo de <strong>I</strong>ncubación para el Control <strong>D</strong>igital de Temperatura y Humedad Relativa</p>
+      <p>Control PID de temperatura y control on/off de humedad.</p>
       <p style="margin-top:8px">Para comenzar, selecciona la red WiFi a la que se conectará el sistema incubador.</p>
     </div>
     <div class="box estado">
@@ -318,6 +323,7 @@ select:focus,input:focus{border-color:#38bdf8}
         <div class="card"><div class="number small" id="numRedes">0</div><div class="label">Redes</div></div>
         <div class="card"><div class="number small" id="modoAP">AP</div><div class="label">Modo</div></div>
       </div>
+      <div class="animales"><img src="/animales.png" alt="Cachora y cocodrilo" width="335" height="70"></div>
     </div>
     <div class="box form">
       <div class="panel-header">Red WiFi <span class="badge">ESP32-S3</span></div>
@@ -975,6 +981,7 @@ void enviarPng(const uint8_t* datos, size_t largo) {
 }
 void manejarLogo()    { enviarPng(LOGO_SADI_PNG, LOGO_SADI_PNG_LEN); }
 void manejarLogoCompleto() { enviarPng(LOGO_SADI_COMPLETO_PNG, LOGO_SADI_COMPLETO_PNG_LEN); }
+void manejarAnimales() { enviarPng(ANIMALES_PNG, ANIMALES_PNG_LEN); }
 void manejarFavicon() { enviarPng(FAVICON_SADI_PNG, FAVICON_SADI_PNG_LEN); }
 
 void enviarPagina(const char* pagina) {
@@ -1426,6 +1433,7 @@ void setup()
   webServer.on(RUTA_REGISTRO, HTTP_GET, manejarPaginaRegistro);
   webServer.on("/logo.png", HTTP_GET, manejarLogo);
   webServer.on("/logo_completo.png", HTTP_GET, manejarLogoCompleto);
+  webServer.on("/animales.png", HTTP_GET, manejarAnimales);
   webServer.on("/favicon.png", HTTP_GET, manejarFavicon);
   webServer.on("/favicon.ico", HTTP_GET, manejarFavicon);
   webServer.on("/api/data", HTTP_GET, manejarApiDatos);
