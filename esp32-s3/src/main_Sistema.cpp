@@ -296,7 +296,7 @@ select:focus,input:focus{border-color:#38bdf8}
 <div class="app">
   <header>
     <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>WiFi</span></h1><div class="status wait" id="status">SIN CONEXIÓN</div></div>
-    <nav class="nav"><a href="/wifi" class="act">📶 WiFi</a><a href="/scope">📈 Scope</a><a href="/registro">📋 Registro</a></nav>
+    <nav class="nav"><a href="/scope">📈 Scope</a><a href="/registro">📋 Registro</a><a href="/wifi" class="act">📶 WiFi</a></nav>
   </header>
   <div class="grid">
     <div class="box welcome">
@@ -339,7 +339,7 @@ select:focus,input:focus{border-color:#38bdf8}
     <div class="box features">
       <h3>¿Qué hace el sistema S.A.D.I?</h3>
       <div class="feature"><div class="ico">🌡️</div><div class="txt"><strong>Monitoreo de condiciones</strong>Seguimiento de la temperatura y humedad dentro de la incubadora.</div></div>
-      <div class="feature"><div class="ico">👁️</div><div class="txt"><strong>Seguimiento en tiempo real</strong>Gráfica en vivo (Scope) de temperatura, humedad, error, salida PID y estado del relé.</div></div>
+      <div class="feature"><div class="ico">👁️</div><div class="txt"><strong>Seguimiento en tiempo real</strong>Gráfica en vivo (Scope) de temperatura, humedad, error, salida PID y estado del humidificador.</div></div>
       <div class="feature"><div class="ico">📍</div><div class="txt"><strong>Control</strong>PID con feed-forward para el foco calentador y on/off con histéresis para el humidificador.</div></div>
       <div class="feature"><div class="ico">⚠️</div><div class="txt"><strong>Aviso de fallas</strong>Si un sensor deja de responder, el sistema apaga los actuadores y lo indica en el Scope.</div></div>
     </div>
@@ -449,6 +449,8 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
 .stat{background:#1e293b;border-radius:12px;padding:10px 14px}
 .stat .label{font-size:.7rem;color:#94a3b8;text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px}
 .stat .value{font-size:1.15rem;font-weight:700;font-variant-numeric:tabular-nums}
+.stat .value.editable{display:inline-block;cursor:pointer;padding:0 8px;margin-left:-8px;border-radius:8px;border:1px dashed #334155}
+.stat .value.editable:hover{border-color:#38bdf8;background:#0f172a}
 .panel{background:#1e293b;border-radius:16px;padding:14px 16px}
 .panel h2{font-size:.95rem;color:#38bdf8;margin-bottom:4px}
 .panel .sub{font-size:.75rem;color:#94a3b8;margin-bottom:12px}
@@ -507,7 +509,7 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
   <header>
     <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>Scope</span></h1>
     <div class="status"><span class="dot" id="dot"></span><span id="statusText">Desconectado</span></div></div>
-    <nav class="nav"><a href="/wifi">📶 WiFi</a><a href="/scope" class="act">📈 Scope</a><a href="/registro">📋 Registro</a></nav>
+    <nav class="nav"><a href="/scope" class="act">📈 Scope</a><a href="/registro">📋 Registro</a><a href="/wifi">📶 WiFi</a></nav>
   </header>
   <div class="falla" id="falla">⚠️ Falla de sensor DHT22 de la incubadora: actuadores apagados.</div>
   <div class="toolbar" id="toolbar">
@@ -566,20 +568,21 @@ const WS_URL='ws://'+(location.hostname||'192.168.4.1')+':81';
 const N=1200;               // muestras en pantalla (4 Hz -> 5 min)
 const RECONEXION_MS=3000;
 const CH=[
-  {k:'sp',   name:'Setpoint T',     u:' °C', color:'#fbbf24', on:true},
+  {k:'sp',   name:'Setpoint T',     u:' °C', color:'#fbbf24', on:true, p:'sp'},
   {k:'pv',   name:'Temperatura',    u:' °C', color:'#38bdf8', on:true},
-  {k:'sp2',  name:'Setpoint HR',    u:' %',  color:'#a78bfa', on:false},
+  {k:'sp2',  name:'Setpoint HR',    u:' %',  color:'#a78bfa', on:false, p:'sph'},
   {k:'pv2',  name:'Humedad',        u:' %',  color:'#FFA500', on:true},
   {k:'err',  name:'Error T',        u:' °C', color:'#ef4444', on:true},
   {k:'ctrl', name:'Salida PID T',   u:' %',  color:'#34d399', on:false},
   {k:'foco', name:'Foco halógeno',  u:' %',  color:'#f97316', on:true, fmt:v=>v>0?v.toFixed(0)+' %':'OFF'},
-  {k:'rele', name:'Relé humedad',   u:'',    color:'#f472b6', on:true, fmt:v=>v>0?'ON':'OFF'}
+  {k:'rele', name:'Humidificador',  u:'',    color:'#f472b6', on:true, fmt:v=>v>0?'ON':'OFF'}
 ];
 const $=id=>document.getElementById(id);
 const canvas=$('scope'),ctx=canvas.getContext('2d'),overlay=$('overlay'),dot=$('dot'),statusText=$('statusText');
 const btnPause=$('btnPause'),btnConnect=$('btnConnect'),toolbar=$('toolbar'),stats=$('stats'),falla=$('falla');
 let head=0,count=0,paused=false,ws=null,manual=false,timer=null,dirty=true;
 
+const tbuf=new Float64Array(N).fill(NaN);   // hora de llegada de cada muestra (s)
 CH.forEach(c=>{
   c.buf=new Float32Array(N).fill(NaN);
   const chip=document.createElement('div');chip.className='ch'+(c.on?'':' off');
@@ -589,6 +592,8 @@ CH.forEach(c=>{
   const st=document.createElement('div');st.className='stat';
   st.innerHTML='<div class="label">'+c.name+'</div><div class="value" style="color:'+c.color+'">—</div>';
   stats.appendChild(st);c.val=st.querySelector('.value');
+  if(c.p){c.val.classList.add('editable');c.val.title='Toca para cambiar el setpoint';
+    c.val.onclick=()=>{const p=params.find(q=>q.k===c.p);if(p)abrirPad(p,true);else mensaje('Configuración aún no cargada.','err');};}
 });
 
 function setConn(on,txt){dot.classList.toggle('on',on);statusText.textContent=txt;overlay.classList.toggle('hidden',on);
@@ -606,13 +611,14 @@ function conectar(){
 function programar(){clearTimeout(timer);timer=setTimeout(conectar,RECONEXION_MS);}
 btnConnect.onclick=()=>{if(ws||!manual){manual=true;clearTimeout(timer);if(ws)ws.close();setConn(false,'Desconectado — presiona Conectar');}else conectar();};
 btnPause.onclick=()=>{paused=!paused;btnPause.textContent=paused?'Reanudar':'Pausar';};
-$('btnClear').onclick=()=>{CH.forEach(c=>c.buf.fill(NaN));head=0;count=0;dirty=true;};
+$('btnClear').onclick=()=>{CH.forEach(c=>c.buf.fill(NaN));tbuf.fill(NaN);head=0;count=0;dirty=true;};
 
 function agregar(d){
   falla.classList.toggle('show',!!d.falla);
   CH.forEach(c=>{const v=(typeof d[c.k]==='number')?d[c.k]:NaN;c.val.textContent=isNaN(v)?'—':(c.fmt?c.fmt(v):v.toFixed(2)+c.u);});
   if(paused)return;
   CH.forEach(c=>{const v=d[c.k];c.buf[head]=(typeof v==='number')?v:NaN;});
+  tbuf[head]=performance.now()/1000;
   head=(head+1)%N;if(count<N)count++;dirty=true;
 }
 
@@ -627,13 +633,25 @@ function dibujar(){
   if(lo===Infinity){lo=0;hi=50;}
   if(hi-lo<2){const m=(hi+lo)/2;lo=m-1;hi=m+1;}
   const pad=(hi-lo)*0.1;lo-=pad;hi+=pad;
-  const L=48,R=8,T=8,B=8,pw=w-L-R,ph=h-T-B;
+  const L=48,R=8,T=8,B=26,pw=w-L-R,ph=h-T-B;
   const y=v=>T+(hi-v)/(hi-lo)*ph;
   ctx.font='11px system-ui,sans-serif';ctx.fillStyle='#64748b';ctx.strokeStyle='#1e293b';ctx.lineWidth=1;
   ctx.textAlign='right';ctx.textBaseline='middle';
   for(let i=0;i<=5;i++){const v=lo+(hi-lo)*i/5,yy=Math.round(y(v))+.5;
     ctx.beginPath();ctx.moveTo(L,yy);ctx.lineTo(w-R,yy);ctx.stroke();ctx.fillText(v.toFixed(1),L-6,yy);}
   for(let i=0;i<=10;i++){const xx=Math.round(L+pw*i/10)+.5;ctx.beginPath();ctx.moveTo(xx,T);ctx.lineTo(xx,h-B);ctx.stroke();}
+  // Eje X: segundos respecto a la muestra más reciente (0 s = ahora)
+  const tUlt=count?tbuf[(head-1+N)%N]:NaN;
+  const dtMed=count>1?(tUlt-tbuf[(head-count+N)%N])/(count-1):0.25;
+  ctx.textAlign='center';ctx.textBaseline='top';ctx.fillStyle='#64748b';
+  for(let i=0;i<=10;i++){
+    const k=Math.round((N-1)*i/10),atras=N-1-k;          // muestras antes de la última
+    let t=atras<count?tbuf[(head-1-atras+N*2)%N]-tUlt:NaN;
+    if(isNaN(t))t=-atras*dtMed;                            // sin datos aún: estima con el periodo medio
+    const xx=L+pw*i/10;ctx.textAlign=i===0?'left':i===10?'right':'center';
+    ctx.fillText((t<=-0.5?Math.round(t):0)+' s',xx,h-B+6);
+  }
+  ctx.textAlign='right';ctx.textBaseline='middle';
   if(lo<0&&hi>0){ctx.strokeStyle='#334155';const y0=Math.round(y(0))+.5;ctx.beginPath();ctx.moveTo(L,y0);ctx.lineTo(w-R,y0);ctx.stroke();}
   ctx.lineWidth=2;ctx.lineJoin='round';
   CH.forEach(c=>{if(!c.on)return;ctx.strokeStyle=c.color;ctx.beginPath();let pen=false;
@@ -671,9 +689,9 @@ function construir(){
 }
 // ---------------- Teclado numérico ----------------
 const padBg=$('padBg'),padDisp=$('padDisp'),padErr=$('padErr');
-let padP=null,padTxt='';
-function abrirPad(p){
-  padP=p;padTxt='';
+let padP=null,padTxt='',padEnviar=false;
+function abrirPad(p,enviar){
+  padP=p;padTxt='';padEnviar=!!enviar;
   $('padTit').textContent=p.n+(p.u?' ('+p.u+')':'');
   $('padRango').textContent='Rango: '+fmtP(p,p.min)+' a '+fmtP(p,p.max)+' · paso '+p.step+' · actual '+fmtP(p,p.v);
   $('padNeg').disabled=!(p.min<0);$('padDot').disabled=decs(p)===0;
@@ -693,7 +711,9 @@ function padTecla(k){
     if(isNaN(v)||v<p.min||v>p.max){padErr.textContent='Fuera de rango ('+fmtP(p,p.min)+' a '+fmtP(p,p.max)+')';padDisp.classList.add('mal');return;}
     v=parseFloat((Math.round((v-p.min)/p.step)*p.step+p.min).toFixed(decs(p)));
     v=Math.min(p.max,Math.max(p.min,v));
-    p.input.value=v;pintar(p);confirmEl.hidden=true;cerrarPad();return;
+    const env=padEnviar;p.input.value=v;pintar(p);confirmEl.hidden=true;cerrarPad();
+    if(env)btnEnviar.onclick();   // desde las lecturas: pasar directo a confirmar
+    return;
   }
   if(k==='C')padTxt='';
   else if(k==='B')padTxt=padTxt.slice(0,-1);
@@ -799,7 +819,7 @@ th{background:#0f172a;color:#94a3b8;position:sticky;top:0;font-weight:600}
 <div class="app">
   <header>
     <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>Registro</span></h1></div>
-    <nav class="nav"><a href="/wifi">📶 WiFi</a><a href="/scope">📈 Scope</a><a href="/registro" class="act">📋 Registro</a></nav>
+    <nav class="nav"><a href="/scope">📈 Scope</a><a href="/registro" class="act">📋 Registro</a><a href="/wifi">📶 WiFi</a></nav>
   </header>
   <div class="panel">
     <div class="bar">
@@ -814,7 +834,7 @@ th{background:#0f172a;color:#94a3b8;position:sticky;top:0;font-weight:600}
     <div class="wrap">
       <table>
         <thead><tr><th>Fecha / tiempo</th><th>T inc (°C)</th><th>H inc (%)</th><th>T amb (°C)</th>
-          <th>SP T (°C)</th><th>Salida PID (%)</th><th>Relé</th><th>Estado</th></tr></thead>
+          <th>SP T (°C)</th><th>Salida PID (%)</th><th>Foco (%)</th><th>Humidificador</th><th>Estado</th></tr></thead>
         <tbody id="tbody"></tbody>
       </table>
     </div>
@@ -828,10 +848,10 @@ function cargar(){
     const lines=txt.split('\n').filter(l=>l.length>0);
     tb.innerHTML='';
     for(let i=lines.length-1;i>=0;i--){
-      const p=lines[i].split(',');if(p.length<8)continue;
+      const p=lines[i].split(',');if(p.length<9)continue;
       const tr=document.createElement('tr');
-      p.slice(0,8).forEach((v,j)=>{const td=document.createElement('td');td.textContent=v||'—';
-        if(j===7)td.className=v==='OK'?'ok':(v==='FALLA_INC'||v==='AMBOS'?'err':'warn');tr.appendChild(td);});
+      p.slice(0,9).forEach((v,j)=>{const td=document.createElement('td');td.textContent=v||'—';
+        if(j===8)td.className=v==='OK'?'ok':(v==='FALLA_INC'||v==='AMBOS'||v==='SOBRETEMP'?'err':'warn');tr.appendChild(td);});
       tb.appendChild(tr);
     }
     info.textContent='Mostrando '+lines.length+' registros recientes (el CSV tiene el historial completo).';
@@ -855,7 +875,7 @@ cargar();setInterval(cargar,2000);
 // ============================================================
 const char* LOG_FILE     = "/registro.csv";
 const char* LOG_FILE_ANT = "/registro_ant.csv";
-const char* LOG_ENCABEZADO = "fecha,t_inc,h_inc,t_amb,sp_t,u_pid_pct,rele,estado";
+const char* LOG_ENCABEZADO = "fecha,t_inc,h_inc,t_amb,sp_t,u_pid_pct,foco_pct,rele,estado";
 constexpr unsigned long Registro_Intervalo_ms = 2000;   // una fila cada 2 s (= muestreo de los DHT22)
 constexpr unsigned long Registro_CSV_ms       = 10000;  // al CSV en flash solo cada 10 s (cabe ~2 días)
 constexpr unsigned long Registro_Flush_ms     = 60000;  // escribe a flash cada 60 s
@@ -1227,6 +1247,7 @@ void manejarNoEncontrado() {
 // FUNCIONES WEBSOCKET
 // ============================================================
 bool Falla_Sensor = true;
+bool Sobretemperatura = false;   // T_inc >= Temperatura_Maxima_Seguridad: foco forzado a 0
 
 void onWsEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
     if (type == WStype_TEXT && length == 4 && memcmp(payload, "ping", 4) == 0) {
@@ -1283,6 +1304,7 @@ void Lazo_de_Control()
   const bool ambiente_ok   = !isnan(T_amb) && (ahora - t_amb) < Limite_Sensor_Sin_Datos_ms;
 
   Falla_Sensor = !incubadora_ok;
+  Sobretemperatura = false;
   if (!incubadora_ok) {
     // Sin medición confiable no se puede cerrar el lazo: todo apagado y PID reiniciado.
     Reiniciar_PID(PID_Temperatura);
@@ -1293,7 +1315,8 @@ void Lazo_de_Control()
   // Temperatura: PID + feed-forward sobre el foco (PWM)
   FeedForward(T_amb, ambiente_ok);
   Calculo_PID(PID_Temperatura, Setpoint, T_inc);
-  if (T_inc >= Temperatura_Maxima_Seguridad) PID_Temperatura.u = 0;
+  Sobretemperatura = (T_inc >= Temperatura_Maxima_Seguridad);
+  if (Sobretemperatura) PID_Temperatura.u = 0;
   Controlar_Calentador_BTS7960(lroundf(PID_Temperatura.u * PWM_MAXIMO));
 
   // Humedad: on/off con histéresis sobre el relé
@@ -1313,17 +1336,20 @@ void Registrar_Datos(bool a_csv)
   portEXIT_CRITICAL(&muxSensors);
 
   const bool ambiente_ok = !isnan(T_amb) && (millis() - t_amb) < Limite_Sensor_Sin_Datos_ms;
-  const char* estado = Falla_Sensor ? (ambiente_ok ? "FALLA_INC" : "AMBOS") : (ambiente_ok ? "OK" : "FALLA_AMB");
+  const char* estado = Falla_Sensor     ? (ambiente_ok ? "FALLA_INC" : "AMBOS")
+                    : Sobretemperatura ? "SOBRETEMP"
+                    : (ambiente_ok ? "OK" : "FALLA_AMB");
 
   char fecha[24];
   Marca_Tiempo(fecha, sizeof(fecha));
   char *linea = Registro_RAM[Registro_Head];
-  snprintf(linea, REG_LARGO, "%s,%s,%s,%s,%.1f,%.1f,%s,%s",
+  snprintf(linea, REG_LARGO, "%s,%s,%s,%s,%.1f,%.1f,%.1f,%s,%s",
            fecha,
            numCsv(Falla_Sensor ? NAN : T_inc).c_str(),
            numCsv(Falla_Sensor ? NAN : H_inc).c_str(),
            numCsv(ambiente_ok ? T_amb : NAN).c_str(),
            Setpoint, PID_Temperatura.u * 100.0f,
+           PWM_Calentador_Actual * 100.0f / PWM_MAXIMO,
            Rele_Humedad_Encendido ? "ON" : "OFF", estado);
 
   if (a_csv) {
@@ -1368,6 +1394,18 @@ void setup()
   fsOk = LittleFS.begin(true);
   if (!fsOk) Serial.println("Fallo al montar LittleFS: el registro solo queda en RAM.");
   else if (!LittleFS.exists(LOG_FILE)) Crear_Archivo_Registro();
+  else {
+    // Si el CSV es de una versión con otras columnas, se archiva como registro_ant.csv
+    File f = LittleFS.open(LOG_FILE, FILE_READ);
+    String encabezado = f ? f.readStringUntil('\n') : String();
+    if (f) f.close();
+    encabezado.trim();
+    if (encabezado != LOG_ENCABEZADO) {
+      LittleFS.remove(LOG_FILE_ANT);
+      LittleFS.rename(LOG_FILE, LOG_FILE_ANT);
+      Crear_Archivo_Registro();
+    }
+  }
   Registro_Pendiente.reserve(1024);
 
   // Los sensores se leen desde el inicio (aunque el WiFi tarde en conectar)
