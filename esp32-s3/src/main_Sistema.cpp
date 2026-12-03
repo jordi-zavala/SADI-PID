@@ -37,7 +37,7 @@ String Password_Wifi_Guardado = "";
 // Configuración Puente H (calentador)
 // 2 kHz: el BTS7960 conmuta lento (menos ruido EMI) y cada conmutación disipa calor;
 // el filamento del halógeno tiene mucha inercia térmica y no necesita frecuencia alta.
-constexpr int FREQ = 10000, RESOLUTION = 8;
+constexpr int FREQ = 15000, RESOLUTION = 8;
 constexpr int PWM_MAXIMO = (1 << RESOLUTION) - 1; // 255
 
 // Configuración de los tiempos del sistema (segundos).
