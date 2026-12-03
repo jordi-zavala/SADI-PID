@@ -269,13 +269,18 @@ void Apagar_Actuadores() {
   Escribir_Rele_Humedad(false);
 }
 
-// Ventilador por PWM en ENB. Arranque suave: empieza en Arranque_Ventilador_Pct y sube
-// poco a poco hasta la potencia de trabajo. Bajar es inmediato. Se llama en loop().
+// Ventilador por PWM en ENB. Desde parado arranca con un empujón a Arranque_Ventilador_Pct
+// (un motor parado puede no arrancar con poco PWM). Pasado Empujon_Ventilador_ms baja a la
+// potencia de trabajo si es menor, o sube en rampa si es mayor. Bajar es inmediato.
+// Se llama en loop().
 constexpr int FREQ_VENTILADOR = 20000;            // Hz
-constexpr float Arranque_Ventilador_Pct = 5.0f;   // % con el que arranca desde parado
-constexpr unsigned long Rampa_Ventilador_ms = 2000; // 0 -> 100 % en este tiempo
+constexpr float Arranque_Ventilador_Pct = 50.0f;  // % del empujón de arranque
+constexpr unsigned long Empujon_Ventilador_ms = 1000; // duración mínima del empujón
+constexpr unsigned long Rampa_Ventilador_ms = 2000;   // 0 -> 100 % en este tiempo
 int Ventilador_Duty = 0;              // duty de trabajo pedido (0..PWM_MAXIMO)
-int Ventilador_Duty_Aplicado = 0;     // duty que realmente tiene ENB (sube con la rampa)
+int Ventilador_Duty_Aplicado = 0;     // duty que realmente tiene ENB
+bool Ventilador_Empujando = false;    // dentro del empujón de arranque
+unsigned long Inicio_Empujon_ms = 0;
 
 void Aplicar_Ventilador(int duty) {
   Ventilador_Duty_Aplicado = duty;
@@ -287,19 +292,27 @@ void Escribir_Ventilador(bool encender, float potencia = Potencia_Ventilador_Pct
   const int duty = encender ? (int)lroundf(constrain(potencia, 0.0f, 1.0f) * PWM_MAXIMO) : 0;
   Ventilador_Duty = duty;
   if (duty == 0) {
+    Ventilador_Empujando = false;
     Aplicar_Ventilador(0);
   } else if (Ventilador_Duty_Aplicado == 0) {
-    // venía parado: arranca en el mínimo de arranque (o menos, si eso es lo pedido)
-    Aplicar_Ventilador(min(duty, (int)lroundf(Arranque_Ventilador_Pct / 100.0f * PWM_MAXIMO)));
-  } else if (duty < Ventilador_Duty_Aplicado) {
+    // venía parado: empujón de arranque
+    Ventilador_Empujando = true;
+    Inicio_Empujon_ms = millis();
+    Aplicar_Ventilador(lroundf(Arranque_Ventilador_Pct / 100.0f * PWM_MAXIMO));
+  } else if (!Ventilador_Empujando && duty < Ventilador_Duty_Aplicado) {
     Aplicar_Ventilador(duty);
   }
-  // si hay que subir, lo hace Actualizar_Ventilador() con la rampa
+  // subir (o terminar el empujón) lo hace Actualizar_Ventilador()
 }
 
 void Actualizar_Ventilador() {
   static unsigned long ultimo = 0;
   const unsigned long ahora = millis();
+  if (Ventilador_Empujando) {
+    if (ahora - Inicio_Empujon_ms < Empujon_Ventilador_ms) { ultimo = ahora; return; }
+    Ventilador_Empujando = false;
+    if (Ventilador_Duty < Ventilador_Duty_Aplicado) Aplicar_Ventilador(Ventilador_Duty);
+  }
   if (Ventilador_Duty_Aplicado >= Ventilador_Duty) { ultimo = ahora; return; }
 
   const int paso = (ahora - ultimo) * PWM_MAXIMO / Rampa_Ventilador_ms;
