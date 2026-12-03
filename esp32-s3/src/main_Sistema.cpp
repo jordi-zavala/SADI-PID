@@ -502,7 +502,21 @@ function log(msg,tipo){logEl.innerHTML='';const d=document.createElement('div');
 function setStatus(t,c){statusEl.textContent=t;statusEl.className='status'+(c?' '+c:'');}
 let escaneando=false;
 const enPortal=location.hostname==='192.168.4.1';
+// Red actual del S.A.D.I: nombre, IP e intensidad de señal
+function senal(rssi){return rssi>=-55?'excelente':rssi>=-67?'buena':rssi>=-75?'regular':'débil';}
+function mostrarConexion(c){
+  if(c&&c.ssid){
+    estadoRedEl.textContent=c.ssid;estadoRedEl.title=c.ssid;
+    estadoModoEl.textContent='Conectado a "'+c.ssid+'" · IP '+c.ip+' · señal '+senal(c.rssi)+' ('+c.rssi+' dBm)';
+    modoAPEl.textContent='STA';
+  }else{
+    estadoRedEl.textContent='—';estadoRedEl.title='';
+    estadoModoEl.textContent=enPortal?'Modo configuración (AP): sin red':'Sin conexión a la red WiFi';
+    modoAPEl.textContent=enPortal?'AP':'STA';
+  }
+}
 function mostrarRedes(d,nuevo){
+  if('conectado' in d)mostrarConexion(d.conectado);
   const previa=selectEl.value;
   const redes=Array.isArray(d.redes)?d.redes.filter((s,i,a)=>Boolean(s)&&a.indexOf(s)===i):[];
   selectEl.innerHTML='';
@@ -510,7 +524,8 @@ function mostrarRedes(d,nuevo){
     log('⚠️ No se detectaron redes. Presiona "Volver a escanear".','err');setStatus('SIN REDES');return;}
   redes.forEach(s=>{const op=document.createElement('option');op.value=s;op.textContent=s;selectEl.appendChild(op);});
   if(redes.includes(previa))selectEl.value=previa;
-  numRedesEl.textContent=String(redes.length);estadoRedEl.textContent=String(redes.length);
+  else if(d.conectado&&redes.includes(d.conectado.ssid))selectEl.value=d.conectado.ssid;
+  numRedesEl.textContent=String(redes.length);
   if(nuevo&&d.codigo<0)log('⚠️ El escaneo falló; se muestra la lista anterior ('+redes.length+'). Intenta de nuevo.','err');
   else if(nuevo&&d.codigo===0)log('⚠️ El escaneo no encontró redes; se muestra la lista anterior.','err');
   else log('📶 '+redes.length+' red(es) encontradas.','ok');
@@ -551,8 +566,12 @@ verPassBtn.addEventListener('click',()=>{const m=passwordEl.type==='password';pa
 btnEscanear.addEventListener('click',()=>cargarRedes(true));
 window.addEventListener('load',()=>{
   modoAPEl.textContent=enPortal?'AP':'STA';
-  if(!enPortal)estadoModoEl.textContent='Conectado a una red (cambiar red)';
-  cargarRedes(false);});
+  if(!enPortal)estadoModoEl.textContent='Consultando red actual...';
+  cargarRedes(false);
+  // Refresca la red actual y la señal cada 10 s (sin escanear de nuevo)
+  setInterval(()=>{if(escaneando||btnGuardar.disabled)return;
+    fetch('/escanear',{cache:'no-store'}).then(r=>r.json()).then(d=>{if('conectado' in d)mostrarConexion(d.conectado);}).catch(()=>{});},10000);
+});
 </script>
 </body>
 </html>)rawliteral";
@@ -581,6 +600,12 @@ header h1{font-size:1.1rem;color:#38bdf8;letter-spacing:.5px}
 .power.on{background:#15803d}.power.on .led{background:#86efac;box-shadow:0 0 6px #86efac}
 .power.off{background:#7f1d1d}.power.off .led{background:#fca5a5}
 .power.armado{background:#b45309}
+.pwr{width:36px;height:36px;border-radius:10px;border:none;display:flex;align-items:center;justify-content:center;cursor:pointer;color:#e2e8f0;background:#334155;flex:0 0 auto}
+.pwr svg{width:18px;height:18px}
+.pwr.on{background:#15803d;color:#fff}
+.pwr.off{background:#b91c1c;color:#fff}
+.pwr.armado{background:#b45309;color:#fff}
+.pwr:disabled{opacity:.5;cursor:default}
 .lazos{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}
 .lazo{display:flex;justify-content:space-between;align-items:center;gap:12px;background:#0f172a;border-radius:12px;padding:10px 12px}
 .lazo strong{display:block;font-size:.88rem}
@@ -671,7 +696,7 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
   <header>
     <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>Scope</span></h1>
     <div class="status"><span class="dot" id="dot"></span><span id="statusText">Desconectado</span></div>
-    <button class="power" id="btnPower" disabled><span class="led"></span><span id="powerTxt">Sistema …</span></button></div>
+    <button class="pwr" id="btnPower" disabled title="Sistema" aria-label="Sistema"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.6 6.6a7.5 7.5 0 1 0 10.8 0"/></svg></button></div>
     <nav class="nav"><a href="/scope" class="act">📈 Scope</a><a href="/registro">📋 Registro</a><a href="/depuracion">🛠️ Depuración</a><a href="/wifi">📶 WiFi</a></nav>
   </header>
   <div class="apagado" id="apagado">🔌 Sistema apagado: foco, humidificador y ventilador desactivados. Los sensores siguen registrando.</div>
@@ -693,11 +718,10 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
 
   <div class="panel">
     <h2>Lazos de control</h2>
-    <div class="sub">Deshabilitar un lazo deja su actuador apagado; el otro lazo, el ventilador y los sensores siguen funcionando. Toca dos veces para confirmar.</div>
-    <div class="lazos">
-      <div class="lazo"><div><strong>🌡️ Temperatura</strong><span>PID + feed-forward sobre el foco halógeno</span></div>
+    <div class="lazos" style="margin-top:10px">
+      <div class="lazo"><div><strong>🌡️ Temperatura</strong><span>PID</span></div>
         <button class="power" id="btnLt" disabled><span class="led"></span><span>…</span></button></div>
-      <div class="lazo"><div><strong>💧 Humedad</strong><span>On/off con histéresis sobre el humidificador</span></div>
+      <div class="lazo"><div><strong>💧 Humedad</strong><span>On/Off</span></div>
         <button class="power" id="btnLh" disabled><span class="led"></span><span>…</span></button></div>
     </div>
   </div>
@@ -807,13 +831,15 @@ function empujar(d,t){
 }
 
 // ---------------- Botón de encendido ----------------
-const btnPower=$('btnPower'),powerTxt=$('powerTxt'),apagadoEl=$('apagado');
+const btnPower=$('btnPower'),apagadoEl=$('apagado');
 let encendido=null,armadoPower=null,cambiandoPower=false;
+// El botón solo lleva el símbolo; el texto va en el tooltip y en aria-label
+function powerTitulo(t){btnPower.title=t;btnPower.setAttribute('aria-label',t);}
 function pintarPower(){
   if(armadoPower||cambiandoPower)return;
   btnPower.disabled=encendido===null;
-  btnPower.className='power'+(encendido===null?'':encendido?' on':' off');
-  powerTxt.textContent=encendido===null?'Sistema …':encendido?'Encendido · Apagar':'Apagado · Encender';
+  btnPower.className='pwr'+(encendido===null?'':encendido?' on':' off');
+  powerTitulo(encendido===null?'Sistema …':encendido?'Sistema encendido · toca para apagar':'Sistema apagado · toca para encender');
   apagadoEl.classList.toggle('show',encendido===false);
 }
 function desarmarPower(){clearTimeout(armadoPower);armadoPower=null;pintarPower();}
@@ -822,12 +848,12 @@ btnPower.onclick=()=>{
   if(encendido===null||cambiandoPower)return;
   if(!armadoPower){
     armadoPower=setTimeout(desarmarPower,4000);
-    btnPower.className='power armado';
-    powerTxt.textContent=encendido?'¿Apagar? Toca otra vez':'¿Encender? Toca otra vez';
+    btnPower.className='pwr armado';
+    powerTitulo(encendido?'¿Apagar? Toca otra vez':'¿Encender? Toca otra vez');
     return;
   }
   const quiero=!encendido;desarmarPower();
-  cambiandoPower=true;btnPower.disabled=true;powerTxt.textContent=quiero?'Encendiendo...':'Apagando...';
+  cambiandoPower=true;btnPower.disabled=true;powerTitulo(quiero?'Encendiendo...':'Apagando...');
   fetch('/sistema',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'on='+(quiero?1:0)})
   .then(r=>r.json()).then(d=>{encendido=!!d.on;})
   .catch(()=>mensaje('❌ No hubo respuesta del S.A.D.I. El estado no cambió.','err'))
@@ -840,14 +866,14 @@ function pintarLazo(L){
   if(L.armado||L.ocupado)return;
   L.b.disabled=L.v===null;
   L.b.className='power'+(L.v===null?'':L.v?' on':' off');
-  L.b.lastElementChild.textContent=L.v===null?'…':L.v?'Activo · Deshabilitar':'Deshabilitado · Activar';
+  L.b.lastElementChild.textContent=L.v===null?'…':L.v?'Activo':'Inactivo';
 }
 LAZOS.forEach(L=>{
   L.b.onclick=()=>{
     if(L.v===null||L.ocupado)return;
     if(!L.armado){
       L.armado=setTimeout(()=>{L.armado=null;pintarLazo(L);},4000);
-      L.b.className='power armado';L.b.lastElementChild.textContent=L.v?'¿Deshabilitar? Toca otra vez':'¿Activar? Toca otra vez';
+      L.b.className='power armado';L.b.lastElementChild.textContent=L.v?'¿Desactivar?':'¿Activar?';
       return;
     }
     clearTimeout(L.armado);L.armado=null;
@@ -1191,12 +1217,7 @@ input[type=range]{width:100%;accent-color:#38bdf8}
   </header>
 
   <div class="panel modo">
-    <div>
-      <h2>Control manual de actuadores</h2>
-      <p>En modo manual el PID de temperatura y el control de humedad se pausan y tú mandas las salidas.
-      Siguen activos el corte del foco por sobretemperatura o falla del sensor y la protección del relé.
-      Si cierras esta pestaña, el sistema vuelve solo a automático en <b id="tout">60</b> s.</p>
-    </div>
+    <h2 style="margin:0">Modo de control</h2>
     <button class="tg" id="btnManual" disabled><span class="led"></span><span id="txtManual">Cargando…</span></button>
   </div>
   <div class="aviso err" id="avBloqueo"></div>
@@ -1212,7 +1233,7 @@ input[type=range]{width:100%;accent-color:#38bdf8}
       <div class="big"><span id="vFoco">0</span> %</div>
       <input type="range" id="rFoco" min="0" max="100" step="1" value="0" disabled>
       <div class="pasos" data-r="rFoco"><button>0</button><button>25</button><button>50</button><button>75</button><button>100</button></div>
-      <div class="real">Aplicado: <b id="aFoco">—</b> <span class="nota">(sube con arranque suave)</span></div>
+      <div class="real">Aplicado: <b id="aFoco">—</b></div>
     </div>
     <div class="card dis" id="cVent">
       <div class="card-top"><h3>🌀 Ventilador</h3><button class="tg" id="tgVent" disabled><span class="led"></span><span>OFF</span></button></div>
@@ -1238,8 +1259,7 @@ const pct=v=>(typeof v==='number')?v.toFixed(0)+' %':'—';
 function pintar(d){
   st=d;const man=d.manual===1,sis=d.sistema===1;
   const bm=$('btnManual');bm.disabled=!sis&&!man;
-  bm.className='tg'+(man?' man':'');$('txtManual').textContent=man?'MANUAL · volver a automático':'AUTOMÁTICO · pasar a manual';
-  $('tout').textContent=d.timeout;
+  bm.className='tg'+(man?' man':'');$('txtManual').textContent=man?'Manual':'Automático';
   $('avApagado').classList.toggle('show',!sis);
   const av=$('avBloqueo');
   av.textContent=d.bloqueo==='sobretemp'?'🔥 Sobretemperatura: el foco está cortado hasta que baje de '+d.tmax+' °C.'
@@ -1764,7 +1784,14 @@ void manejarEscanear() {
     if (webServer.hasArg("nuevo")) Iniciar_Escaneo();
     else Revisar_Escaneo();
     String j = "{\"escaneando\":" + String(Escaneo_En_Curso ? "true" : "false") +
-               ",\"codigo\":" + String(Ultimo_Codigo_Scan) + ",\"redes\":" + Redes_Cache + "}";
+               ",\"codigo\":" + String(Ultimo_Codigo_Scan) + ",\"redes\":" + Redes_Cache;
+    // Red a la que está conectado el S.A.D.I (null en modo portal o si se cayó la conexión)
+    if (!Modo_Portal && WiFi.status() == WL_CONNECTED)
+        j += ",\"conectado\":{\"ssid\":\"" + escaparJson(WiFi.SSID()) + "\",\"ip\":\"" + WiFi.localIP().toString() +
+             "\",\"rssi\":" + String(WiFi.RSSI()) + "}";
+    else
+        j += ",\"conectado\":null";
+    j += "}";
     webServer.sendHeader("Cache-Control", "no-cache");
     webServer.send(200, "application/json; charset=utf-8", j);
 }
