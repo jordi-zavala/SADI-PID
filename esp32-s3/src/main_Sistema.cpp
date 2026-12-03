@@ -2,7 +2,6 @@
 #include <cmath>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <DHT.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
@@ -11,12 +10,12 @@
 #include <WebSocketsServer.h>
 #include <LittleFS.h>
 #include <time.h>
+#include <esp_system.h>
 #include "logo_sadi.h"
 
 // ============================================================
 // PINES
 // ============================================================
-#define TIPO_DHT DHT22
 // Todos en el header izquierdo (J1) del ESP32-S3-DevKitC-1, agrupados por módulo y sin pines de arranque (3, 46).
 #define EN_Calentador 4           // BTS7960 R_EN/L_EN
 #define RPWM_Calentador 5         // BTS7960 RPWM
@@ -36,7 +35,9 @@ String Nombre_Wifi_Guardado = "";
 String Password_Wifi_Guardado = "";
 
 // Configuración Puente H (calentador)
-constexpr int FREQ = 15000, RESOLUTION = 8;
+// 2 kHz: el BTS7960 conmuta lento (menos ruido EMI) y cada conmutación disipa calor;
+// el filamento del halógeno tiene mucha inercia térmica y no necesita frecuencia alta.
+constexpr int FREQ = 10000, RESOLUTION = 8;
 constexpr int PWM_MAXIMO = (1 << RESOLUTION) - 1; // 255
 
 // Configuración de los tiempos del sistema (segundos).
@@ -140,8 +141,55 @@ void Calculo_PID(Controlador_PID &pid, float sp, float pv)
 // ============================================================
 // SENSORES DHT22
 // ============================================================
-DHT dht1(Sensor_DHT22_Sistema, TIPO_DHT);
-DHT dht2(Sensor_DHT22_Ambiental, TIPO_DHT);
+// Lector propio del DHT22. La librería de Adafruit apaga las interrupciones durante
+// toda la trama y, si la señal llega con ruido, espera hasta 80 pulsos con timeouts
+// de decenas de ms cada uno en el S3: >300 ms sin interrupciones y el watchdog
+// reinicia el chip. Aquí cada pulso tiene un límite de 100 µs y la lectura se
+// abandona al primer fallo, así la sección crítica dura ~5 ms como máximo.
+portMUX_TYPE muxDHT = portMUX_INITIALIZER_UNLOCKED;
+
+// Espera mientras el pin esté en 'nivel'; devuelve la duración en µs o -1 si excede max_us
+static inline int32_t DHT_Esperar(uint8_t pin, int nivel, uint32_t max_us) {
+  const uint32_t t0 = micros();
+  while (digitalRead(pin) == nivel) {
+    if (micros() - t0 > max_us) return -1;
+  }
+  return micros() - t0;
+}
+
+bool Leer_DHT22(uint8_t pin, float &T, float &H) {
+  uint8_t d[5] = {0, 0, 0, 0, 0};
+
+  // Señal de inicio: LOW ~2 ms (fuera de la sección crítica, se permite ceder la CPU)
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, LOW);
+  vTaskDelay(pdMS_TO_TICKS(2));
+
+  bool ok = true;
+  portENTER_CRITICAL(&muxDHT);
+  pinMode(pin, INPUT_PULLUP);
+  // Respuesta del sensor: baja en 20-40 µs, LOW ~80 µs, HIGH ~80 µs
+  if (DHT_Esperar(pin, HIGH, 100) < 0 || DHT_Esperar(pin, LOW, 100) < 0 || DHT_Esperar(pin, HIGH, 100) < 0) {
+    ok = false;
+  }
+  // 40 bits: LOW ~50 µs + HIGH ~27 µs (0) o ~70 µs (1)
+  for (int i = 0; ok && i < 40; i++) {
+    if (DHT_Esperar(pin, LOW, 100) < 0) { ok = false; break; }
+    const int32_t alto = DHT_Esperar(pin, HIGH, 100);
+    if (alto < 0) { ok = false; break; }
+    d[i / 8] <<= 1;
+    if (alto > 45) d[i / 8] |= 1;
+  }
+  portEXIT_CRITICAL(&muxDHT);
+
+  if (!ok) return false;
+  if ((uint8_t)(d[0] + d[1] + d[2] + d[3]) != d[4]) return false;   // checksum
+
+  H = ((d[0] << 8) | d[1]) * 0.1f;
+  T = (((d[2] & 0x7F) << 8) | d[3]) * 0.1f;
+  if (d[2] & 0x80) T = -T;
+  return H <= 100.0f && T > -40.0f && T < 80.0f;
+}
 
 volatile float Point_Value_Humedad_Incubadora = NAN, Point_Value_Temperatura_Incubadora = NAN,
                Point_Value_Temperatura_Ambiental = NAN;
@@ -153,9 +201,9 @@ void Lectura_de_sensores(void *)
   TickType_t Ultimo = xTaskGetTickCount();
   for (;;)
   {
-    float T_inc = dht1.readTemperature();
-    float H_inc = dht1.readHumidity();
-    float T_amb = dht2.readTemperature();
+    float T_inc = NAN, H_inc = NAN, T_amb = NAN, H_amb = NAN;
+    if (!Leer_DHT22(Sensor_DHT22_Sistema, T_inc, H_inc)) T_inc = H_inc = NAN;
+    if (!Leer_DHT22(Sensor_DHT22_Ambiental, T_amb, H_amb)) T_amb = NAN;
     unsigned long ahora = millis();
 
     portENTER_CRITICAL(&muxSensors);
@@ -283,6 +331,11 @@ void Aplicar_Manual() {
 // Botón virtual de encendido (interfaz web). Se guarda en flash para que
 // tras un corte de luz el sistema vuelva al mismo estado.
 bool Sistema_Encendido = true;
+
+// Lazos habilitados (interruptores del Scope, se guardan en flash).
+// Deshabilitar un lazo deja su actuador apagado: temperatura -> foco en 0, humedad -> relé abierto.
+bool Lazo_Temperatura_On = true;
+bool Lazo_Humedad_On = true;
 
 // Control on/off con histéresis:
 //   H <= SP - hist  -> enciende     H >= SP + hist  -> apaga     entre ambos -> mantiene
@@ -528,12 +581,19 @@ header h1{font-size:1.1rem;color:#38bdf8;letter-spacing:.5px}
 .power.on{background:#15803d}.power.on .led{background:#86efac;box-shadow:0 0 6px #86efac}
 .power.off{background:#7f1d1d}.power.off .led{background:#fca5a5}
 .power.armado{background:#b45309}
+.lazos{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}
+.lazo{display:flex;justify-content:space-between;align-items:center;gap:12px;background:#0f172a;border-radius:12px;padding:10px 12px}
+.lazo strong{display:block;font-size:.88rem}
+.lazo span{font-size:.72rem;color:#94a3b8}
+.lazo .power span{font-size:.8rem;color:#fff}
 .power:disabled{opacity:.6;cursor:default}
 .apagado{display:none;background:#334155;color:#e2e8f0;border-radius:12px;padding:10px 14px;font-size:.85rem;font-weight:600}
 .apagado.show{display:block}
 .falla{display:none;background:#7f1d1d;color:#fecaca;border-radius:12px;padding:10px 14px;font-size:.85rem;font-weight:600}
 .falla.show{display:block}
-.toolbar{display:flex;flex-wrap:wrap;gap:10px;padding:10px 12px;background:#1e293b;border-radius:12px;align-items:center}
+.toolbar{display:flex;flex-direction:column;gap:10px;padding:10px 12px;background:#1e293b;border-radius:12px}
+.chips,.tb-btns{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.tb-btns{padding-top:10px;border-top:1px solid #334155}
 .ch{display:flex;align-items:center;gap:6px;padding:6px 12px;border-radius:20px;background:#0f172a;font-size:.78rem;cursor:pointer;user-select:none;border:1px solid #334155;transition:.15s}
 .ch:hover{border-color:#38bdf8}.ch.off{opacity:.35}
 .sw{width:12px;height:12px;border-radius:3px}
@@ -618,16 +678,29 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
   <div class="apagado" id="manual" style="background:#78350f;color:#fde68a">🛠️ Modo manual activo: el PID y el control de humedad están pausados. <a href="/depuracion" style="color:#fff">Ir a Depuración</a></div>
   <div class="falla" id="falla">⚠️ Falla de sensor DHT22 de la incubadora: actuadores apagados.</div>
   <div class="toolbar" id="toolbar">
-    <div class="spacer"></div>
-    <button class="btn" id="btnPause">Pausar</button>
-    <button class="btn" id="btnClear">Limpiar</button>
-    <button class="btn primary" id="btnConnect">Desconectar</button>
+    <div class="chips" id="chips"></div>
+    <div class="tb-btns">
+      <button class="btn" id="btnPause">Pausar</button>
+      <button class="btn" id="btnClear">Limpiar</button>
+      <button class="btn primary" id="btnConnect">Desconectar</button>
+    </div>
   </div>
   <div class="scope-wrap">
     <canvas id="scope"></canvas>
     <div class="overlay" id="overlay">Conectando...</div>
   </div>
   <div class="stats" id="stats"></div>
+
+  <div class="panel">
+    <h2>Lazos de control</h2>
+    <div class="sub">Deshabilitar un lazo deja su actuador apagado; el otro lazo, el ventilador y los sensores siguen funcionando. Toca dos veces para confirmar.</div>
+    <div class="lazos">
+      <div class="lazo"><div><strong>🌡️ Temperatura</strong><span>PID + feed-forward sobre el foco halógeno</span></div>
+        <button class="power" id="btnLt" disabled><span class="led"></span><span>…</span></button></div>
+      <div class="lazo"><div><strong>💧 Humedad</strong><span>On/off con histéresis sobre el humidificador</span></div>
+        <button class="power" id="btnLh" disabled><span class="led"></span><span>…</span></button></div>
+    </div>
+  </div>
 
   <div class="panel">
     <h2>Ajustes del sistema</h2>
@@ -690,12 +763,16 @@ const btnPause=$('btnPause'),btnConnect=$('btnConnect'),toolbar=$('toolbar'),sta
 let head=0,count=0,paused=false,ws=null,manual=false,timer=null,dirty=true;
 
 const tbuf=new Float64Array(N).fill(NaN);   // hora de llegada de cada muestra (s)
+// Canales visibles: se recuerdan en este navegador (sobreviven recargas y reinicios del S.A.D.I)
+const CLAVE_CANALES='sadi_scope_canales';
+try{const g=JSON.parse(localStorage.getItem(CLAVE_CANALES)||'{}');CH.forEach(c=>{if(typeof g[c.k]==='boolean')c.on=g[c.k];});}catch(e){}
+function guardarCanales(){try{const g={};CH.forEach(c=>{g[c.k]=c.on;});localStorage.setItem(CLAVE_CANALES,JSON.stringify(g));}catch(e){}}
 CH.forEach(c=>{
   c.buf=new Float32Array(N).fill(NaN);
   const chip=document.createElement('div');chip.className='ch'+(c.on?'':' off');
   chip.innerHTML='<span class="sw" style="background:'+c.color+'"></span>'+c.name;
-  chip.onclick=()=>{c.on=!c.on;chip.classList.toggle('off',!c.on);dirty=true;};
-  toolbar.insertBefore(chip,toolbar.querySelector('.spacer'));
+  chip.onclick=()=>{c.on=!c.on;chip.classList.toggle('off',!c.on);dirty=true;guardarCanales();};
+  $('chips').appendChild(chip);
   const st=document.createElement('div');st.className='stat';
   st.innerHTML='<div class="label">'+c.name+'</div><div class="value" style="color:'+c.color+'">—</div>';
   stats.appendChild(st);c.val=st.querySelector('.value');
@@ -757,8 +834,34 @@ btnPower.onclick=()=>{
   .finally(()=>{cambiandoPower=false;pintarPower();});
 };
 
+// ---------------- Lazos de control (temperatura / humedad) ----------------
+const LAZOS=[{k:'lt',b:$('btnLt'),v:null,armado:null,ocupado:false},{k:'lh',b:$('btnLh'),v:null,armado:null,ocupado:false}];
+function pintarLazo(L){
+  if(L.armado||L.ocupado)return;
+  L.b.disabled=L.v===null;
+  L.b.className='power'+(L.v===null?'':L.v?' on':' off');
+  L.b.lastElementChild.textContent=L.v===null?'…':L.v?'Activo · Deshabilitar':'Deshabilitado · Activar';
+}
+LAZOS.forEach(L=>{
+  L.b.onclick=()=>{
+    if(L.v===null||L.ocupado)return;
+    if(!L.armado){
+      L.armado=setTimeout(()=>{L.armado=null;pintarLazo(L);},4000);
+      L.b.className='power armado';L.b.lastElementChild.textContent=L.v?'¿Deshabilitar? Toca otra vez':'¿Activar? Toca otra vez';
+      return;
+    }
+    clearTimeout(L.armado);L.armado=null;
+    const quiero=!L.v;L.ocupado=true;L.b.disabled=true;L.b.lastElementChild.textContent='Enviando...';
+    fetch('/sistema',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:L.k+'='+(quiero?1:0)})
+    .then(r=>r.json()).then(d=>{LAZOS.forEach(o=>{if(typeof d[o.k]==='number')o.v=d[o.k]===1;});})
+    .catch(()=>mensaje('❌ No hubo respuesta del S.A.D.I. El lazo no cambió.','err'))
+    .finally(()=>{L.ocupado=false;LAZOS.forEach(pintarLazo);});
+  };
+});
+
 function agregar(d){
   if(typeof d.on==='number'){encendido=d.on===1;pintarPower();}
+  LAZOS.forEach(L=>{if(typeof d[L.k]==='number'){L.v=d[L.k]===1;pintarLazo(L);}});
   falla.classList.toggle('show',!!d.falla&&d.on!==0&&d.man!==1);
   $('manual').classList.toggle('show',d.man===1);
   CH.forEach(c=>{const v=(typeof d[c.k]==='number')?d[c.k]:NaN;c.val.textContent=isNaN(v)?'—':(c.fmt?c.fmt(v):v.toFixed(2)+c.u);});
@@ -1360,16 +1463,47 @@ void Aplicar_Encendido(bool encender, bool guardar) {
     Serial.println(encender ? "Sistema ENCENDIDO (web)" : "Sistema APAGADO (web)");
 }
 
-// POST /sistema  on=1|0  -> {"on":1|0}
+void Aplicar_Lazos(bool temp, bool hum, bool guardar) {
+    if (Lazo_Temperatura_On && !temp && !Modo_Manual) {
+        Reiniciar_PID(PID_Temperatura);
+        Controlar_Calentador_BTS7960(0);       // efecto inmediato
+    }
+    if (Lazo_Humedad_On && !hum && !Modo_Manual) Escribir_Rele_Humedad(false);
+    Lazo_Temperatura_On = temp;
+    Lazo_Humedad_On = hum;
+    if (guardar) {
+        preferences.begin("control", false);
+        preferences.putBool("lt", temp);
+        preferences.putBool("lh", hum);
+        preferences.end();
+        Serial.printf("Lazos: temperatura(PID)=%s humedad(on/off)=%s\n", temp ? "ON" : "OFF", hum ? "ON" : "OFF");
+    }
+}
+
+String jsonSistema() {
+    return String("{\"on\":") + (Sistema_Encendido ? 1 : 0) + ",\"lt\":" + (Lazo_Temperatura_On ? 1 : 0) +
+           ",\"lh\":" + (Lazo_Humedad_On ? 1 : 0) + "}";
+}
+
+// POST /sistema  on=1|0, lt=1|0 (lazo temperatura), lh=1|0 (lazo humedad) -> {"on":..,"lt":..,"lh":..}
 void manejarSistema() {
+    for (const char* k : {"on", "lt", "lh"}) {
+        if (webServer.hasArg(k) && webServer.arg(k) != "0" && webServer.arg(k) != "1") {
+            webServer.send(400, "application/json", String("{\"error\":\"") + k + " debe ser 0 o 1\"}");
+            return;
+        }
+    }
     if (webServer.hasArg("on")) {
-        const String s = webServer.arg("on");
-        if (s != "0" && s != "1") { webServer.send(400, "application/json", "{\"error\":\"on debe ser 0 o 1\"}"); return; }
-        const bool quiero = (s == "1");
+        const bool quiero = webServer.arg("on") == "1";
         if (quiero != Sistema_Encendido) Aplicar_Encendido(quiero, true);
     }
+    if (webServer.hasArg("lt") || webServer.hasArg("lh")) {
+        const bool lt = webServer.hasArg("lt") ? webServer.arg("lt") == "1" : Lazo_Temperatura_On;
+        const bool lh = webServer.hasArg("lh") ? webServer.arg("lh") == "1" : Lazo_Humedad_On;
+        if (lt != Lazo_Temperatura_On || lh != Lazo_Humedad_On) Aplicar_Lazos(lt, lh, true);
+    }
     webServer.sendHeader("Cache-Control", "no-cache");
-    webServer.send(200, "application/json", String("{\"on\":") + (Sistema_Encendido ? 1 : 0) + "}");
+    webServer.send(200, "application/json", jsonSistema());
 }
 
 // ---- Depuración: modo manual ----
@@ -1635,8 +1769,28 @@ void manejarEscanear() {
     webServer.send(200, "application/json; charset=utf-8", j);
 }
 
+const char* Motivo_Reinicio() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:  return "POWERON (se conecto la alimentacion)";
+        case ESP_RST_BROWNOUT: return "BROWNOUT (bajo voltaje en el ESP32)";
+        case ESP_RST_PANIC:    return "PANIC (error del programa)";
+        case ESP_RST_INT_WDT:  return "WATCHDOG INT (interrupciones apagadas demasiado tiempo)";
+        case ESP_RST_TASK_WDT: return "WATCHDOG TAREA (una tarea no soltó la CPU)";
+        case ESP_RST_WDT:      return "WATCHDOG (programa trabado)";
+        case ESP_RST_SW:       return "SOFTWARE (reinicio por codigo)";
+        case ESP_RST_EXT:      return "EXTERNO (boton RESET)";
+        default:               return "OTRO";
+    }
+}
+
 void manejarDiag() {
     String t;
+    t += "encendido_hace=" + String(millis() / 1000) + " s\n";
+    t += "ultimo_reinicio=" + String(Motivo_Reinicio()) + "\n";
+    t += "foco_pwm=" + String(PWM_Calentador_Actual * 100.0f / PWM_MAXIMO, 1) + " %  (objetivo " +
+         String(PWM_Calentador_Objetivo * 100.0f / PWM_MAXIMO, 1) + " %)\n";
+    t += "falla_sensor=" + String(Falla_Sensor ? "SI" : "no") +
+         "  sobretemperatura=" + String(Sobretemperatura ? "SI" : "no") + "\n";
     t += "modo=" + String((int)WiFi.getMode()) + "  (1=STA, 2=AP, 3=AP+STA)\n";
     t += "portal=" + String(Modo_Portal ? "si" : "no") + "\n";
     t += "sta_status=" + String((int)WiFi.status()) + "  (3=conectado, 1=no encontro red, 6=desconectado)\n";
@@ -1759,6 +1913,8 @@ void enviarDatosScope() {
     json += "\"falla\":" + String(Falla_Sensor ? 1 : 0);
     json += ",\"on\":" + String(Sistema_Encendido ? 1 : 0);
     json += ",\"man\":" + String(Modo_Manual ? 1 : 0);
+    json += ",\"lt\":" + String(Lazo_Temperatura_On ? 1 : 0);
+    json += ",\"lh\":" + String(Lazo_Humedad_On ? 1 : 0);
     json += "}";
 
     wsServer.broadcastTXT(json);
@@ -1811,14 +1967,20 @@ void Lazo_de_Control()
   }
 
   // Temperatura: PID + feed-forward sobre el foco (PWM)
-  FeedForward(T_amb, ambiente_ok);
-  Calculo_PID(PID_Temperatura, Setpoint, T_inc);
   Sobretemperatura = (T_inc >= Temperatura_Maxima_Seguridad);
-  if (Sobretemperatura) PID_Temperatura.u = 0;
-  Controlar_Calentador_BTS7960(lroundf(PID_Temperatura.u * PWM_MAXIMO));
+  if (Lazo_Temperatura_On) {
+    FeedForward(T_amb, ambiente_ok);
+    Calculo_PID(PID_Temperatura, Setpoint, T_inc);
+    if (Sobretemperatura) PID_Temperatura.u = 0;
+    Controlar_Calentador_BTS7960(lroundf(PID_Temperatura.u * PWM_MAXIMO));
+  } else {
+    Reiniciar_PID(PID_Temperatura);    // sin acumular error mientras está deshabilitado
+    Controlar_Calentador_BTS7960(0);
+  }
 
   // Humedad: on/off con histéresis sobre el relé
-  Control_OnOff_Humedad(H_inc);
+  if (Lazo_Humedad_On) Control_OnOff_Humedad(H_inc);
+  else if (Rele_Humedad_Encendido) Escribir_Rele_Humedad(false);
 }
 
 // Una fila de registro: lecturas, setpoint, salida del PID, relé y estado de los sensores
@@ -1866,6 +2028,8 @@ void Registrar_Datos(bool a_csv)
 void setup()
 {
   Serial.begin(115200);
+  Serial.println();
+  Serial.println("Motivo del reinicio: " + String(Motivo_Reinicio()));
 
   pinMode(EN_Calentador, OUTPUT);
   pinMode(RPWM_Calentador, OUTPUT);
@@ -1876,8 +2040,8 @@ void setup()
   Escribir_Rele_Humedad(false);
   digitalWrite(EN_Calentador, HIGH);
 
-  dht1.begin();
-  dht2.begin();
+  pinMode(Sensor_DHT22_Sistema, INPUT_PULLUP);    // línea de datos en reposo (alto)
+  pinMode(Sensor_DHT22_Ambiental, INPUT_PULLUP);
 
   ledcAttach(RPWM_Calentador, FREQ, RESOLUTION);
   ledcAttach(ENB_Ventilador, FREQ_VENTILADOR, RESOLUTION);
@@ -1892,6 +2056,8 @@ void setup()
   // Estado del botón virtual de encendido (por defecto encendido)
   preferences.begin("control", true);
   const bool encendido_guardado = preferences.getBool("on", true);
+  Lazo_Temperatura_On = preferences.getBool("lt", true);
+  Lazo_Humedad_On = preferences.getBool("lh", true);
   preferences.end();
   Aplicar_Encendido(encendido_guardado, false);
 
