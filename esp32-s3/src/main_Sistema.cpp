@@ -35,9 +35,10 @@ String Nombre_Wifi_Guardado = "";
 String Password_Wifi_Guardado = "";
 
 // Configuración Puente H (calentador)
-// 2 kHz: el BTS7960 conmuta lento (menos ruido EMI) y cada conmutación disipa calor;
-// el filamento del halógeno tiene mucha inercia térmica y no necesita frecuencia alta.
-constexpr int FREQ = 15000, RESOLUTION = 8;
+// 20 kHz: por encima del oído humano (a 2 y 15 kHz el foco/módulo se escuchaba) y
+// dentro del máximo recomendado del BTS7960 (~25 kHz). Más frecuencia = algo más de
+// calor por conmutación (~1 W con este foco), que el disipador aguanta sin problema.
+constexpr int FREQ = 20000, RESOLUTION = 8;
 constexpr int PWM_MAXIMO = (1 << RESOLUTION) - 1; // 255
 
 // Configuración de los tiempos del sistema (segundos).
@@ -268,35 +269,43 @@ void Apagar_Actuadores() {
   Escribir_Rele_Humedad(false);
 }
 
-// Ventilador por PWM en ENB. Arranca 100 % un momento (un motor parado puede no
-// arrancar al 50 %) y luego baja a la potencia de trabajo. Se llama en loop().
+// Ventilador por PWM en ENB. Arranque suave: empieza en Arranque_Ventilador_Pct y sube
+// poco a poco hasta la potencia de trabajo. Bajar es inmediato. Se llama en loop().
 constexpr int FREQ_VENTILADOR = 20000;            // Hz
-constexpr unsigned long Arranque_Ventilador_ms = 500;
+constexpr float Arranque_Ventilador_Pct = 5.0f;   // % con el que arranca desde parado
+constexpr unsigned long Rampa_Ventilador_ms = 2000; // 0 -> 100 % en este tiempo
 int Ventilador_Duty = 0;              // duty de trabajo pedido (0..PWM_MAXIMO)
-bool Ventilador_Arrancando = false;   // dentro del empujón inicial al 100 %
-unsigned long Inicio_Ventilador_ms = 0;
+int Ventilador_Duty_Aplicado = 0;     // duty que realmente tiene ENB (sube con la rampa)
+
+void Aplicar_Ventilador(int duty) {
+  Ventilador_Duty_Aplicado = duty;
+  ledcWrite(ENB_Ventilador, duty);
+}
 
 void Escribir_Ventilador(bool encender, float potencia = Potencia_Ventilador_Pct / 100.0f) {
   digitalWrite(IN3_Ventilador, HIGH);
   const int duty = encender ? (int)lroundf(constrain(potencia, 0.0f, 1.0f) * PWM_MAXIMO) : 0;
-  if (duty == 0) {
-    Ventilador_Arrancando = false;
-    ledcWrite(ENB_Ventilador, 0);
-  } else if (Ventilador_Duty == 0) {
-    Ventilador_Arrancando = true;              // venía parado: empujón de arranque
-    Inicio_Ventilador_ms = millis();
-    ledcWrite(ENB_Ventilador, PWM_MAXIMO);
-  } else if (!Ventilador_Arrancando) {
-    ledcWrite(ENB_Ventilador, duty);
-  }
   Ventilador_Duty = duty;
+  if (duty == 0) {
+    Aplicar_Ventilador(0);
+  } else if (Ventilador_Duty_Aplicado == 0) {
+    // venía parado: arranca en el mínimo de arranque (o menos, si eso es lo pedido)
+    Aplicar_Ventilador(min(duty, (int)lroundf(Arranque_Ventilador_Pct / 100.0f * PWM_MAXIMO)));
+  } else if (duty < Ventilador_Duty_Aplicado) {
+    Aplicar_Ventilador(duty);
+  }
+  // si hay que subir, lo hace Actualizar_Ventilador() con la rampa
 }
 
 void Actualizar_Ventilador() {
-  if (Ventilador_Arrancando && millis() - Inicio_Ventilador_ms >= Arranque_Ventilador_ms) {
-    Ventilador_Arrancando = false;
-    ledcWrite(ENB_Ventilador, Ventilador_Duty);
-  }
+  static unsigned long ultimo = 0;
+  const unsigned long ahora = millis();
+  if (Ventilador_Duty_Aplicado >= Ventilador_Duty) { ultimo = ahora; return; }
+
+  const int paso = (ahora - ultimo) * PWM_MAXIMO / Rampa_Ventilador_ms;
+  if (paso < 1) return;
+  ultimo = ahora;
+  Aplicar_Ventilador(min(Ventilador_Duty_Aplicado + paso, Ventilador_Duty));
 }
 
 // ============================================================
@@ -1566,7 +1575,7 @@ String jsonDepuracion(const String& msg) {
     j += ",\"vent_on\":" + String(Manual.vent_on ? 1 : 0) + ",\"vent_pct\":" + numJson(Manual.vent_pct, 0);
     j += ",\"rele_on\":" + String(Manual.rele_on ? 1 : 0);
     j += ",\"foco_real\":" + numJson(PWM_Calentador_Actual * 100.0f / PWM_MAXIMO, 0);
-    j += ",\"vent_real\":" + numJson(Ventilador_Duty * 100.0f / PWM_MAXIMO, 0);
+    j += ",\"vent_real\":" + numJson(Ventilador_Duty_Aplicado * 100.0f / PWM_MAXIMO, 0);
     j += ",\"rele_real\":" + String(Rele_Humedad_Encendido ? 1 : 0);
     j += ",\"rele_espera\":" + String(espera_rele);
     j += ",\"bloqueo\":\"" + String(bloqueo) + "\"";
