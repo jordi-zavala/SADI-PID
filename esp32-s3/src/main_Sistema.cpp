@@ -64,6 +64,7 @@ float Histeresis_Humedad = 3.0;            // ±%HR alrededor del setpoint
 float Temperatura_Maxima_Seguridad = 40.0; // °C: por encima se apaga el calentador
 float Kp_Temperatura = 0;                  // se calcula en setup() si no hay valor guardado
 float Ti_Temperatura = Tiempo_de_Subida_Sistema_Temperatura; // s
+float Potencia_Ventilador_Pct = 50.0;      // % de PWM del ventilador en modo automático
 
 struct Parametro {
   const char* k;       // clave (formulario, JSON y Preferences)
@@ -80,6 +81,7 @@ Parametro PARAMETROS[] = {
   {"tmax",  "Temperatura máxima (corte)",    "°C",  35.0, 45.0, 0.5,   &Temperatura_Maxima_Seguridad},
   {"kp",    "Kp temperatura",                "",   0.005,  0.5, 0.001, &Kp_Temperatura},
   {"ti",    "Ti temperatura",                "s",   20.0, 600.0, 1.0,  &Ti_Temperatura},
+  {"vent",  "Potencia ventilador",           "%",    0.0, 100.0, 1.0,  &Potencia_Ventilador_Pct},
 };
 constexpr size_t N_PARAMETROS = sizeof(PARAMETROS) / sizeof(PARAMETROS[0]);
 
@@ -221,13 +223,12 @@ void Apagar_Actuadores() {
 // Ventilador por PWM en ENB. Arranca 100 % un momento (un motor parado puede no
 // arrancar al 50 %) y luego baja a la potencia de trabajo. Se llama en loop().
 constexpr int FREQ_VENTILADOR = 20000;            // Hz
-constexpr float Potencia_Ventilador = 0.50f;     // 0..1 en operación normal
 constexpr unsigned long Arranque_Ventilador_ms = 500;
 int Ventilador_Duty = 0;              // duty de trabajo pedido (0..PWM_MAXIMO)
 bool Ventilador_Arrancando = false;   // dentro del empujón inicial al 100 %
 unsigned long Inicio_Ventilador_ms = 0;
 
-void Escribir_Ventilador(bool encender, float potencia = Potencia_Ventilador) {
+void Escribir_Ventilador(bool encender, float potencia = Potencia_Ventilador_Pct / 100.0f) {
   digitalWrite(IN3_Ventilador, HIGH);
   const int duty = encender ? (int)lroundf(constrain(potencia, 0.0f, 1.0f) * PWM_MAXIMO) : 0;
   if (duty == 0) {
@@ -263,7 +264,7 @@ bool Modo_Manual = false;
 unsigned long Ultimo_Latido_Manual_ms = 0;
 struct {
   bool foco_on = false;  float foco_pct = 0;
-  bool vent_on = true;   float vent_pct = Potencia_Ventilador * 100.0f;
+  bool vent_on = true;   float vent_pct = 50.0f;
   bool rele_on = false;
 } Manual;
 
@@ -1377,7 +1378,7 @@ void Entrar_Modo_Manual() {
     Manual.foco_pct = PWM_Calentador_Objetivo * 100.0f / PWM_MAXIMO;
     Manual.foco_on  = PWM_Calentador_Objetivo > 0;
     Manual.vent_on  = Ventilador_Duty > 0;
-    Manual.vent_pct = Ventilador_Duty > 0 ? Ventilador_Duty * 100.0f / PWM_MAXIMO : Potencia_Ventilador * 100.0f;
+    Manual.vent_pct = Ventilador_Duty > 0 ? Ventilador_Duty * 100.0f / PWM_MAXIMO : Potencia_Ventilador_Pct;
     Manual.rele_on  = Rele_Humedad_Encendido;
     Reiniciar_PID(PID_Temperatura);
     Modo_Manual = true;
@@ -1496,9 +1497,10 @@ void manejarGuardarConfig() {
     for (size_t i = 0; i < N_PARAMETROS; i++) *PARAMETROS[i].valor = nuevos[i];
     Aplicar_Ganancias_PID(PID_Temperatura, Kp_Temperatura, Ti_Temperatura);
     Guardar_Parametros();
+    if (Sistema_Encendido && !Modo_Manual) Escribir_Ventilador(true);   // nueva potencia al instante
 
-    Serial.printf("Config: SP=%.1f SPH=%.0f hist=%.1f Tmax=%.1f Kp=%.4f Ti=%.0f\n",
-                  Setpoint, Setpoint_Humedad, Histeresis_Humedad, Temperatura_Maxima_Seguridad, Kp_Temperatura, Ti_Temperatura);
+    Serial.printf("Config: SP=%.1f SPH=%.0f hist=%.1f Tmax=%.1f Kp=%.4f Ti=%.0f Vent=%.0f%%\n",
+                  Setpoint, Setpoint_Humedad, Histeresis_Humedad, Temperatura_Maxima_Seguridad, Kp_Temperatura, Ti_Temperatura, Potencia_Ventilador_Pct);
     responderConfig(true, "");
 }
 
