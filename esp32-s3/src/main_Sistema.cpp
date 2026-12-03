@@ -53,6 +53,7 @@ constexpr double K_Temperatura = 68.50;
 // Seguridad
 constexpr unsigned long Limite_Sensor_Sin_Datos_ms = 10000; // sin lecturas válidas -> salidas apagadas
 constexpr unsigned long Tiempo_Minimo_Rele_ms = 10000;      // protege el relé de conmutaciones rápidas
+constexpr unsigned long Rampa_Calentador_ms = 1500;         // arranque suave del foco: 0 -> 100 % en este tiempo
 
 // ============================================================
 // PARÁMETROS AJUSTABLES DESDE LA INTERFAZ (se guardan en memoria flash)
@@ -178,11 +179,32 @@ bool Rele_Humedad_Encendido = false;
 unsigned long Ultimo_Cambio_Rele_ms = 0;
 
 int PWM_Calentador_Actual = 0;   // duty realmente aplicado al foco (0..PWM_MAXIMO)
+int PWM_Calentador_Objetivo = 0; // duty pedido por el control; la rampa lo alcanza poco a poco
 
-void Controlar_Calentador_BTS7960(int velocidad) {
-  velocidad = constrain(velocidad, 0, PWM_MAXIMO);
+void Escribir_PWM_Calentador(int velocidad) {
   PWM_Calentador_Actual = velocidad;
   ledcWrite(RPWM_Calentador, velocidad);
+}
+
+// Fija el duty deseado del foco. Bajar es inmediato (seguridad);
+// subir lo hace Actualizar_Rampa_Calentador() con arranque suave.
+void Controlar_Calentador_BTS7960(int velocidad) {
+  velocidad = constrain(velocidad, 0, PWM_MAXIMO);
+  PWM_Calentador_Objetivo = velocidad;
+  if (velocidad < PWM_Calentador_Actual) Escribir_PWM_Calentador(velocidad);
+}
+
+// Arranque suave: el filamento frío del halógeno consume ~10 veces su corriente
+// nominal; un salto de 0 a 100 % dispara la protección de la fuente. Se llama en loop().
+void Actualizar_Rampa_Calentador() {
+  static unsigned long ultimo = 0;
+  const unsigned long ahora = millis();
+  if (PWM_Calentador_Actual >= PWM_Calentador_Objetivo) { ultimo = ahora; return; }
+
+  const int paso = (ahora - ultimo) * PWM_MAXIMO / Rampa_Calentador_ms;
+  if (paso < 1) return;            // aún no toca subir: se acumula el tiempo
+  ultimo = ahora;
+  Escribir_PWM_Calentador(min(PWM_Calentador_Actual + paso, PWM_Calentador_Objetivo));
 }
 
 void Escribir_Rele_Humedad(bool encender) {
@@ -195,6 +217,71 @@ void Apagar_Actuadores() {
   Controlar_Calentador_BTS7960(0);
   Escribir_Rele_Humedad(false);
 }
+
+// Ventilador por PWM en ENB. Arranca 100 % un momento (un motor parado puede no
+// arrancar al 50 %) y luego baja a la potencia de trabajo. Se llama en loop().
+constexpr int FREQ_VENTILADOR = 20000;            // Hz
+constexpr float Potencia_Ventilador = 0.50f;     // 0..1 en operación normal
+constexpr unsigned long Arranque_Ventilador_ms = 500;
+int Ventilador_Duty = 0;              // duty de trabajo pedido (0..PWM_MAXIMO)
+bool Ventilador_Arrancando = false;   // dentro del empujón inicial al 100 %
+unsigned long Inicio_Ventilador_ms = 0;
+
+void Escribir_Ventilador(bool encender, float potencia = Potencia_Ventilador) {
+  digitalWrite(IN3_Ventilador, HIGH);
+  const int duty = encender ? (int)lroundf(constrain(potencia, 0.0f, 1.0f) * PWM_MAXIMO) : 0;
+  if (duty == 0) {
+    Ventilador_Arrancando = false;
+    ledcWrite(ENB_Ventilador, 0);
+  } else if (Ventilador_Duty == 0) {
+    Ventilador_Arrancando = true;              // venía parado: empujón de arranque
+    Inicio_Ventilador_ms = millis();
+    ledcWrite(ENB_Ventilador, PWM_MAXIMO);
+  } else if (!Ventilador_Arrancando) {
+    ledcWrite(ENB_Ventilador, duty);
+  }
+  Ventilador_Duty = duty;
+}
+
+void Actualizar_Ventilador() {
+  if (Ventilador_Arrancando && millis() - Inicio_Ventilador_ms >= Arranque_Ventilador_ms) {
+    Ventilador_Arrancando = false;
+    ledcWrite(ENB_Ventilador, Ventilador_Duty);
+  }
+}
+
+// ============================================================
+// MODO MANUAL (pestaña de depuración)
+// El PID y el on/off de humedad se pausan; las salidas las fija la interfaz.
+// Se conservan las protecciones: corte del foco por sobretemperatura o falla
+// del sensor, tiempo mínimo entre conmutaciones del relé y arranque suave.
+// Si la pestaña deja de comunicarse, se vuelve solo al modo automático.
+// ============================================================
+constexpr unsigned long Timeout_Manual_ms = 60000;
+
+bool Modo_Manual = false;
+unsigned long Ultimo_Latido_Manual_ms = 0;
+struct {
+  bool foco_on = false;  float foco_pct = 0;
+  bool vent_on = true;   float vent_pct = Potencia_Ventilador * 100.0f;
+  bool rele_on = false;
+} Manual;
+
+bool Falla_Sensor = true;
+bool Sobretemperatura = false;   // T_inc >= Temperatura_Maxima_Seguridad: foco forzado a 0
+
+void Aplicar_Manual() {
+  const bool foco_bloqueado = Falla_Sensor || Sobretemperatura;
+  Controlar_Calentador_BTS7960((Manual.foco_on && !foco_bloqueado)
+                               ? (int)lroundf(Manual.foco_pct / 100.0f * PWM_MAXIMO) : 0);
+  Escribir_Ventilador(Manual.vent_on, Manual.vent_pct / 100.0f);
+  if (Manual.rele_on != Rele_Humedad_Encendido && millis() - Ultimo_Cambio_Rele_ms >= Tiempo_Minimo_Rele_ms)
+    Escribir_Rele_Humedad(Manual.rele_on);
+}
+
+// Botón virtual de encendido (interfaz web). Se guarda en flash para que
+// tras un corte de luz el sistema vuelva al mismo estado.
+bool Sistema_Encendido = true;
 
 // Control on/off con histéresis:
 //   H <= SP - hist  -> enciende     H >= SP + hist  -> apaga     entre ambos -> mantiene
@@ -300,7 +387,7 @@ select:focus,input:focus{border-color:#38bdf8}
 <div class="app">
   <header>
     <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>WiFi</span></h1><div class="status wait" id="status">SIN CONEXIÓN</div></div>
-    <nav class="nav"><a href="/scope">📈 Scope</a><a href="/registro">📋 Registro</a><a href="/wifi" class="act">📶 WiFi</a></nav>
+    <nav class="nav"><a href="/scope">📈 Scope</a><a href="/registro">📋 Registro</a><a href="/depuracion">🛠️ Depuración</a><a href="/wifi" class="act">📶 WiFi</a></nav>
   </header>
   <div class="grid">
     <div class="box welcome">
@@ -435,6 +522,14 @@ header h1{font-size:1.1rem;color:#38bdf8;letter-spacing:.5px}
 .nav a:hover{background:#475569}.nav a.act{background:#0284c7;color:#fff}
 .dot{width:10px;height:10px;border-radius:50%;background:#ef4444;transition:.2s}
 .dot.on{background:#22c55e}
+.power{display:flex;align-items:center;gap:8px;padding:8px 16px;border-radius:20px;border:none;font-size:.8rem;font-weight:700;cursor:pointer;color:#fff;background:#475569;transition:.15s}
+.power .led{width:10px;height:10px;border-radius:50%;background:#94a3b8}
+.power.on{background:#15803d}.power.on .led{background:#86efac;box-shadow:0 0 6px #86efac}
+.power.off{background:#7f1d1d}.power.off .led{background:#fca5a5}
+.power.armado{background:#b45309}
+.power:disabled{opacity:.6;cursor:default}
+.apagado{display:none;background:#334155;color:#e2e8f0;border-radius:12px;padding:10px 14px;font-size:.85rem;font-weight:600}
+.apagado.show{display:block}
 .falla{display:none;background:#7f1d1d;color:#fecaca;border-radius:12px;padding:10px 14px;font-size:.85rem;font-weight:600}
 .falla.show{display:block}
 .toolbar{display:flex;flex-wrap:wrap;gap:10px;padding:10px 12px;background:#1e293b;border-radius:12px;align-items:center}
@@ -514,9 +609,12 @@ canvas{width:100%;height:min(55vh,460px);display:block;border-radius:8px;backgro
 <div class="app">
   <header>
     <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>Scope</span></h1>
-    <div class="status"><span class="dot" id="dot"></span><span id="statusText">Desconectado</span></div></div>
-    <nav class="nav"><a href="/scope" class="act">📈 Scope</a><a href="/registro">📋 Registro</a><a href="/wifi">📶 WiFi</a></nav>
+    <div class="status"><span class="dot" id="dot"></span><span id="statusText">Desconectado</span></div>
+    <button class="power" id="btnPower" disabled><span class="led"></span><span id="powerTxt">Sistema …</span></button></div>
+    <nav class="nav"><a href="/scope" class="act">📈 Scope</a><a href="/registro">📋 Registro</a><a href="/depuracion">🛠️ Depuración</a><a href="/wifi">📶 WiFi</a></nav>
   </header>
+  <div class="apagado" id="apagado">🔌 Sistema apagado: foco, humidificador y ventilador desactivados. Los sensores siguen registrando.</div>
+  <div class="apagado" id="manual" style="background:#78350f;color:#fde68a">🛠️ Modo manual activo: el PID y el control de humedad están pausados. <a href="/depuracion" style="color:#fff">Ir a Depuración</a></div>
   <div class="falla" id="falla">⚠️ Falla de sensor DHT22 de la incubadora: actuadores apagados.</div>
   <div class="toolbar" id="toolbar">
     <div class="spacer"></div>
@@ -630,8 +728,38 @@ function empujar(d,t){
   dirty=true;
 }
 
+// ---------------- Botón de encendido ----------------
+const btnPower=$('btnPower'),powerTxt=$('powerTxt'),apagadoEl=$('apagado');
+let encendido=null,armadoPower=null,cambiandoPower=false;
+function pintarPower(){
+  if(armadoPower||cambiandoPower)return;
+  btnPower.disabled=encendido===null;
+  btnPower.className='power'+(encendido===null?'':encendido?' on':' off');
+  powerTxt.textContent=encendido===null?'Sistema …':encendido?'Encendido · Apagar':'Apagado · Encender';
+  apagadoEl.classList.toggle('show',encendido===false);
+}
+function desarmarPower(){clearTimeout(armadoPower);armadoPower=null;pintarPower();}
+// Dos toques para confirmar (confirm() no funciona en algunos navegadores de portal cautivo)
+btnPower.onclick=()=>{
+  if(encendido===null||cambiandoPower)return;
+  if(!armadoPower){
+    armadoPower=setTimeout(desarmarPower,4000);
+    btnPower.className='power armado';
+    powerTxt.textContent=encendido?'¿Apagar? Toca otra vez':'¿Encender? Toca otra vez';
+    return;
+  }
+  const quiero=!encendido;desarmarPower();
+  cambiandoPower=true;btnPower.disabled=true;powerTxt.textContent=quiero?'Encendiendo...':'Apagando...';
+  fetch('/sistema',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'on='+(quiero?1:0)})
+  .then(r=>r.json()).then(d=>{encendido=!!d.on;})
+  .catch(()=>mensaje('❌ No hubo respuesta del S.A.D.I. El estado no cambió.','err'))
+  .finally(()=>{cambiandoPower=false;pintarPower();});
+};
+
 function agregar(d){
-  falla.classList.toggle('show',!!d.falla);
+  if(typeof d.on==='number'){encendido=d.on===1;pintarPower();}
+  falla.classList.toggle('show',!!d.falla&&d.on!==0&&d.man!==1);
+  $('manual').classList.toggle('show',d.man===1);
   CH.forEach(c=>{const v=(typeof d[c.k]==='number')?d[c.k]:NaN;c.val.textContent=isNaN(v)?'—':(c.fmt?c.fmt(v):v.toFixed(2)+c.u);});
   if(paused)return;
   empujar(d,performance.now()/1000);
@@ -845,7 +973,7 @@ th{background:#0f172a;color:#94a3b8;position:sticky;top:0;font-weight:600}
 <div class="app">
   <header>
     <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>Registro</span></h1></div>
-    <nav class="nav"><a href="/scope">📈 Scope</a><a href="/registro" class="act">📋 Registro</a><a href="/wifi">📶 WiFi</a></nav>
+    <nav class="nav"><a href="/scope">📈 Scope</a><a href="/registro" class="act">📋 Registro</a><a href="/depuracion">🛠️ Depuración</a><a href="/wifi">📶 WiFi</a></nav>
   </header>
   <div class="panel">
     <div class="bar">
@@ -892,6 +1020,167 @@ btnBorrar.onclick=()=>{
 };
 $('btnAct').onclick=cargar;
 cargar();setInterval(cargar,2000);
+</script>
+</body>
+</html>)rawliteral";
+
+const char PAGINA_DEPURACION[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>S.A.D.I · Depuración</title>
+<link rel="icon" type="image/png" href="/favicon.png">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0f172a;color:#e2e8f0;font-family:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;min-height:100vh;padding:16px;display:flex;justify-content:center}
+.app{width:100%;max-width:1200px;display:flex;flex-direction:column;gap:12px}
+header{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;padding:12px 16px;background:#1e293b;border-radius:16px}
+.nav{display:flex;gap:8px;flex-wrap:wrap}
+.nav a{padding:8px 14px;border-radius:10px;background:#334155;color:#e2e8f0;text-decoration:none;font-size:.8rem;font-weight:700;white-space:nowrap}
+.nav a:hover{background:#475569}.nav a.act{background:#0284c7;color:#fff}
+.head-top{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.marca{display:flex;align-items:center;gap:12px;margin:0}
+.marca img{height:40px;width:auto;display:block}
+.marca span{font-size:1rem;color:#94a3b8;font-weight:600;padding-left:12px;border-left:1px solid #334155;letter-spacing:.5px}
+.panel{background:#1e293b;border-radius:16px;padding:14px 16px}
+.modo{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
+.modo h2{font-size:.95rem;color:#38bdf8;margin-bottom:4px}
+.modo p{font-size:.78rem;color:#94a3b8;max-width:640px;line-height:1.45}
+.lect{display:flex;gap:16px;font-size:.85rem;color:#94a3b8;flex-wrap:wrap}
+.lect b{color:#e2e8f0;font-variant-numeric:tabular-nums}
+.aviso{display:none;border-radius:12px;padding:10px 14px;font-size:.85rem;font-weight:600}
+.aviso.show{display:block}
+.aviso.warn{background:#78350f;color:#fde68a}.aviso.err{background:#7f1d1d;color:#fecaca}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.card{background:#1e293b;border-radius:16px;padding:14px 16px;display:flex;flex-direction:column;gap:10px;transition:opacity .2s}
+.card.dis{opacity:.45}
+.card-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.card h3{font-size:.95rem;color:#e2e8f0}
+.real{font-size:.75rem;color:#94a3b8}.real b{color:#38bdf8;font-variant-numeric:tabular-nums}
+.big{font-size:2rem;font-weight:700;font-variant-numeric:tabular-nums;color:#38bdf8}
+input[type=range]{width:100%;accent-color:#38bdf8}
+.pasos{display:flex;gap:6px;flex-wrap:wrap}
+.pasos button{flex:1;padding:6px 0;border-radius:8px;border:none;background:#334155;color:#e2e8f0;font-size:.75rem;font-weight:600;cursor:pointer}
+.pasos button:hover{background:#475569}.pasos button:disabled{opacity:.4;cursor:default}
+.tg{display:flex;align-items:center;gap:8px;padding:8px 16px;border-radius:20px;border:none;font-size:.8rem;font-weight:700;cursor:pointer;color:#fff;background:#475569;white-space:nowrap}
+.tg .led{width:10px;height:10px;border-radius:50%;background:#94a3b8}
+.tg.on{background:#15803d}.tg.on .led{background:#86efac;box-shadow:0 0 6px #86efac}
+.tg.man{background:#b45309}.tg.man .led{background:#fde68a;box-shadow:0 0 6px #fde68a}
+.tg:disabled{opacity:.5;cursor:default}
+.nota{font-size:.72rem;color:#64748b;min-height:1em}
+.msg{font-size:.8rem;color:#f87171;min-height:1em}
+@media(max-width:640px){
+  body{padding:10px}
+  header{flex-direction:column;align-items:stretch;gap:10px}
+  .head-top{justify-content:space-between}
+  .nav a{flex:1;text-align:center;padding:10px 6px}
+  .marca img{height:30px}.marca{gap:8px}.marca span{padding-left:8px;font-size:.9rem}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="head-top"><h1 class="marca"><img src="/logo.png" alt="S.A.D.I" width="168" height="40"><span>Depuración</span></h1></div>
+    <nav class="nav"><a href="/scope">📈 Scope</a><a href="/registro">📋 Registro</a><a href="/depuracion" class="act">🛠️ Depuración</a><a href="/wifi">📶 WiFi</a></nav>
+  </header>
+
+  <div class="panel modo">
+    <div>
+      <h2>Control manual de actuadores</h2>
+      <p>En modo manual el PID de temperatura y el control de humedad se pausan y tú mandas las salidas.
+      Siguen activos el corte del foco por sobretemperatura o falla del sensor y la protección del relé.
+      Si cierras esta pestaña, el sistema vuelve solo a automático en <b id="tout">60</b> s.</p>
+    </div>
+    <button class="tg" id="btnManual" disabled><span class="led"></span><span id="txtManual">Cargando…</span></button>
+  </div>
+  <div class="aviso err" id="avBloqueo"></div>
+  <div class="aviso warn" id="avApagado">🔌 El sistema está apagado. Enciéndelo desde el Scope para usar el modo manual.</div>
+  <div class="panel lect">
+    <span>T incubadora: <b id="lT">—</b></span><span>H incubadora: <b id="lH">—</b></span><span>Corte foco: <b id="lTmax">—</b></span>
+  </div>
+  <div class="msg" id="msg"></div>
+
+  <div class="cards">
+    <div class="card dis" id="cFoco">
+      <div class="card-top"><h3>💡 Foco halógeno</h3><button class="tg" id="tgFoco" disabled><span class="led"></span><span>OFF</span></button></div>
+      <div class="big"><span id="vFoco">0</span> %</div>
+      <input type="range" id="rFoco" min="0" max="100" step="1" value="0" disabled>
+      <div class="pasos" data-r="rFoco"><button>0</button><button>25</button><button>50</button><button>75</button><button>100</button></div>
+      <div class="real">Aplicado: <b id="aFoco">—</b> <span class="nota">(sube con arranque suave)</span></div>
+    </div>
+    <div class="card dis" id="cVent">
+      <div class="card-top"><h3>🌀 Ventilador</h3><button class="tg" id="tgVent" disabled><span class="led"></span><span>OFF</span></button></div>
+      <div class="big"><span id="vVent">0</span> %</div>
+      <input type="range" id="rVent" min="0" max="100" step="1" value="50" disabled>
+      <div class="pasos" data-r="rVent"><button>0</button><button>25</button><button>50</button><button>75</button><button>100</button></div>
+      <div class="real">Aplicado: <b id="aVent">—</b></div>
+    </div>
+    <div class="card dis" id="cRele">
+      <div class="card-top"><h3>💧 Humidificador</h3><button class="tg" id="tgRele" disabled><span class="led"></span><span>OFF</span></button></div>
+      <div class="big" id="vRele">OFF</div>
+      <div class="real">Relé: <b id="aRele">—</b></div>
+      <div class="nota" id="nRele"></div>
+    </div>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let st=null,ocupado=0,arrastrando={};
+function tg(b,on,txtOn,txtOff){b.classList.toggle('on',on);b.querySelector('span:last-child').textContent=on?(txtOn||'ON'):(txtOff||'OFF');}
+const pct=v=>(typeof v==='number')?v.toFixed(0)+' %':'—';
+
+function pintar(d){
+  st=d;const man=d.manual===1,sis=d.sistema===1;
+  const bm=$('btnManual');bm.disabled=!sis&&!man;
+  bm.className='tg'+(man?' man':'');$('txtManual').textContent=man?'MANUAL · volver a automático':'AUTOMÁTICO · pasar a manual';
+  $('tout').textContent=d.timeout;
+  $('avApagado').classList.toggle('show',!sis);
+  const av=$('avBloqueo');
+  av.textContent=d.bloqueo==='sobretemp'?'🔥 Sobretemperatura: el foco está cortado hasta que baje de '+d.tmax+' °C.'
+               :d.bloqueo==='falla'?'⚠️ Falla del sensor de la incubadora: el foco no se puede encender.':'';
+  av.classList.toggle('show',man&&d.bloqueo!=='');
+  $('lT').textContent=d.t===null?'—':d.t.toFixed(1)+' °C';$('lH').textContent=d.h===null?'—':d.h.toFixed(1)+' %';
+  $('lTmax').textContent=d.tmax.toFixed(1)+' °C';
+  ['cFoco','cVent','cRele'].forEach(id=>$(id).classList.toggle('dis',!man));
+  [['Foco','foco'],['Vent','vent']].forEach(([n,k])=>{
+    const tb=$('tg'+n),r=$('r'+n);tb.disabled=r.disabled=!man;
+    document.querySelectorAll('[data-r="r'+n+'"] button').forEach(b=>b.disabled=!man);
+    tg(tb,d[k+'_on']===1);
+    if(!arrastrando[n]&&!ocupado){r.value=d[k+'_pct'];$('v'+n).textContent=Math.round(d[k+'_pct']);}
+    $('a'+n).textContent=pct(d[k+'_real']);
+  });
+  $('tgRele').disabled=!man;tg($('tgRele'),d.rele_on===1);
+  $('vRele').textContent=d.rele_on===1?'ON':'OFF';
+  $('aRele').textContent=d.rele_real===1?'ON':'OFF';
+  $('nRele').textContent=(man&&d.rele_on!==d.rele_real)?'⏳ Cambia en '+d.rele_espera+' s (protección del relé).':'';
+  if(d.msg)$('msg').textContent='⚠️ '+d.msg;
+}
+function enviar(campos){
+  ocupado++;$('msg').textContent='';
+  const body=Object.entries(campos).map(([k,v])=>k+'='+encodeURIComponent(v)).join('&');
+  return fetch('/api/depuracion',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body})
+    .then(r=>r.json()).then(d=>{ocupado--;pintar(d);})
+    .catch(()=>{ocupado--;$('msg').textContent='❌ No hubo respuesta del S.A.D.I.';});
+}
+function leer(){if(ocupado)return;fetch('/api/depuracion',{cache:'no-store'}).then(r=>r.json()).then(pintar).catch(()=>{$('msg').textContent='❌ Sin conexión con el S.A.D.I, reintentando...';});}
+
+$('btnManual').onclick=()=>{if(st)enviar({manual:st.manual===1?0:1});};
+$('tgFoco').onclick=()=>{if(st)enviar({foco_on:st.foco_on===1?0:1});};
+$('tgVent').onclick=()=>{if(st)enviar({vent_on:st.vent_on===1?0:1});};
+$('tgRele').onclick=()=>{if(st)enviar({rele_on:st.rele_on===1?0:1});};
+
+// Deslizadores: se envía al soltar y, mientras se arrastra, como mucho cada 300 ms
+[['Foco','foco_pct'],['Vent','vent_pct']].forEach(([n,k])=>{
+  const r=$('r'+n);let t=null;
+  const mandar=()=>{t=null;enviar({[k]:r.value});};
+  r.oninput=()=>{arrastrando[n]=true;$('v'+n).textContent=r.value;if(!t)t=setTimeout(mandar,300);};
+  r.onchange=()=>{arrastrando[n]=false;clearTimeout(t);mandar();};
+  document.querySelectorAll('[data-r="r'+n+'"] button').forEach(b=>b.onclick=()=>{r.value=b.textContent;$('v'+n).textContent=r.value;enviar({[k]:r.value});});
+});
+
+leer();setInterval(leer,1000);
 </script>
 </body>
 </html>)rawliteral";
@@ -963,6 +1252,7 @@ const char* HOST_MDNS = "sadi";
 const char* RUTA_WIFI  = "/wifi";
 const char* RUTA_SCOPE = "/scope";
 const char* RUTA_REGISTRO = "/registro";
+const char* RUTA_DEPURACION = "/depuracion";
 
 DNSServer dnsServer;
 WebServer webServer(80);
@@ -1051,6 +1341,129 @@ void responderConfig(bool ok, const String& msg) {
 
 void manejarLeerConfig() { responderConfig(true, ""); }
 
+// ---- Botón virtual de encendido ----
+void Aplicar_Encendido(bool encender, bool guardar) {
+    Sistema_Encendido = encender;
+    if (!encender) {
+        Modo_Manual = false;       // apagar el sistema también sale del modo manual
+        // Apagado inmediato, sin esperar al siguiente periodo del lazo
+        Reiniciar_PID(PID_Temperatura);
+        Apagar_Actuadores();
+    }
+    Escribir_Ventilador(encender);
+    if (guardar) {
+        preferences.begin("control", false);
+        preferences.putBool("on", encender);
+        preferences.end();
+    }
+    Serial.println(encender ? "Sistema ENCENDIDO (web)" : "Sistema APAGADO (web)");
+}
+
+// POST /sistema  on=1|0  -> {"on":1|0}
+void manejarSistema() {
+    if (webServer.hasArg("on")) {
+        const String s = webServer.arg("on");
+        if (s != "0" && s != "1") { webServer.send(400, "application/json", "{\"error\":\"on debe ser 0 o 1\"}"); return; }
+        const bool quiero = (s == "1");
+        if (quiero != Sistema_Encendido) Aplicar_Encendido(quiero, true);
+    }
+    webServer.sendHeader("Cache-Control", "no-cache");
+    webServer.send(200, "application/json", String("{\"on\":") + (Sistema_Encendido ? 1 : 0) + "}");
+}
+
+// ---- Depuración: modo manual ----
+void Entrar_Modo_Manual() {
+    // Parte de las salidas actuales para que no haya saltos
+    Manual.foco_pct = PWM_Calentador_Objetivo * 100.0f / PWM_MAXIMO;
+    Manual.foco_on  = PWM_Calentador_Objetivo > 0;
+    Manual.vent_on  = Ventilador_Duty > 0;
+    Manual.vent_pct = Ventilador_Duty > 0 ? Ventilador_Duty * 100.0f / PWM_MAXIMO : Potencia_Ventilador * 100.0f;
+    Manual.rele_on  = Rele_Humedad_Encendido;
+    Reiniciar_PID(PID_Temperatura);
+    Modo_Manual = true;
+    Serial.println("Modo manual ACTIVADO (depuración)");
+}
+
+void Salir_Modo_Manual() {
+    Modo_Manual = false;
+    Reiniciar_PID(PID_Temperatura);
+    Controlar_Calentador_BTS7960(0);        // el PID retoma desde cero en el siguiente periodo
+    Escribir_Ventilador(Sistema_Encendido); // vuelve a la potencia normal
+    Serial.println("Modo manual DESACTIVADO: control automático");
+}
+
+String jsonDepuracion(const String& msg) {
+    float T, H;
+    portENTER_CRITICAL(&muxSensors);
+    T = Point_Value_Temperatura_Incubadora;
+    H = Point_Value_Humedad_Incubadora;
+    portEXIT_CRITICAL(&muxSensors);
+    if (Falla_Sensor) T = H = NAN;
+
+    const unsigned long desde_rele = millis() - Ultimo_Cambio_Rele_ms;
+    const unsigned long espera_rele = desde_rele >= Tiempo_Minimo_Rele_ms ? 0 : (Tiempo_Minimo_Rele_ms - desde_rele + 999) / 1000;
+    const char* bloqueo = Falla_Sensor ? "falla" : Sobretemperatura ? "sobretemp" : "";
+
+    String j = "{";
+    j += "\"sistema\":" + String(Sistema_Encendido ? 1 : 0);
+    j += ",\"manual\":" + String(Modo_Manual ? 1 : 0);
+    j += ",\"foco_on\":" + String(Manual.foco_on ? 1 : 0) + ",\"foco_pct\":" + numJson(Manual.foco_pct, 0);
+    j += ",\"vent_on\":" + String(Manual.vent_on ? 1 : 0) + ",\"vent_pct\":" + numJson(Manual.vent_pct, 0);
+    j += ",\"rele_on\":" + String(Manual.rele_on ? 1 : 0);
+    j += ",\"foco_real\":" + numJson(PWM_Calentador_Actual * 100.0f / PWM_MAXIMO, 0);
+    j += ",\"vent_real\":" + numJson(Ventilador_Duty * 100.0f / PWM_MAXIMO, 0);
+    j += ",\"rele_real\":" + String(Rele_Humedad_Encendido ? 1 : 0);
+    j += ",\"rele_espera\":" + String(espera_rele);
+    j += ",\"bloqueo\":\"" + String(bloqueo) + "\"";
+    j += ",\"t\":" + numJson(T, 1) + ",\"h\":" + numJson(H, 1) + ",\"tmax\":" + numJson(Temperatura_Maxima_Seguridad, 1);
+    j += ",\"timeout\":" + String(Timeout_Manual_ms / 1000);
+    if (msg.length()) j += ",\"msg\":\"" + escaparJson(msg) + "\"";
+    return j + "}";
+}
+
+bool argBool(const char* k, bool &dest) {
+    if (!webServer.hasArg(k)) return false;
+    dest = webServer.arg(k) == "1";
+    return true;
+}
+bool argPct(const char* k, float &dest) {
+    if (!webServer.hasArg(k)) return false;
+    const float v = webServer.arg(k).toFloat();
+    if (!std::isfinite(v)) return false;
+    dest = constrain(v, 0.0f, 100.0f);
+    return true;
+}
+
+// GET  /api/depuracion -> estado      POST -> manual, foco_on, foco_pct, vent_on, vent_pct, rele_on (opcionales)
+// Cualquier petición cuenta como "latido": la pestaña abierta mantiene el modo manual.
+void manejarDepuracion() {
+    Ultimo_Latido_Manual_ms = millis();
+    String msg;
+
+    bool quiere_manual;
+    if (argBool("manual", quiere_manual) && quiere_manual != Modo_Manual) {
+        if (quiere_manual && !Sistema_Encendido) msg = "Enciende el sistema primero (botón en Scope).";
+        else if (quiere_manual) Entrar_Modo_Manual();
+        else Salir_Modo_Manual();
+    }
+
+    if (Modo_Manual) {
+        bool cambio = false;
+        cambio |= argBool("foco_on", Manual.foco_on);
+        cambio |= argPct("foco_pct", Manual.foco_pct);
+        cambio |= argBool("vent_on", Manual.vent_on);
+        cambio |= argPct("vent_pct", Manual.vent_pct);
+        cambio |= argBool("rele_on", Manual.rele_on);
+        if (cambio) Aplicar_Manual();   // efecto inmediato, sin esperar al lazo
+    } else if (msg.length() == 0 && (webServer.hasArg("foco_on") || webServer.hasArg("foco_pct") ||
+               webServer.hasArg("vent_on") || webServer.hasArg("vent_pct") || webServer.hasArg("rele_on"))) {
+        msg = "Activa el modo manual para mover las salidas.";
+    }
+
+    webServer.sendHeader("Cache-Control", "no-cache");
+    webServer.send(200, "application/json; charset=utf-8", jsonDepuracion(msg));
+}
+
 // Valida TODOS los valores antes de aplicar alguno: o se aplica todo o nada.
 void manejarGuardarConfig() {
     float nuevos[N_PARAMETROS];
@@ -1096,6 +1509,7 @@ void manejarRaiz()         { redirigir(Modo_Portal ? RUTA_WIFI : RUTA_SCOPE); }
 void manejarPaginaWifi()   { enviarPagina(PAGINA_WIFI); }
 void manejarPaginaScope()  { enviarPagina(PAGINA_SCOPE); }
 void manejarPaginaRegistro() { enviarPagina(PAGINA_REGISTRO); }
+void manejarPaginaDepuracion() { enviarPagina(PAGINA_DEPURACION); }
 
 // ---- Registro ----
 void manejarApiDatos() {
@@ -1231,6 +1645,7 @@ void manejarDiag() {
     t += "heap_libre=" + String(ESP.getFreeHeap()) + "\n";
     t += "pid_T: Kp=" + String(PID_Temperatura.Kpd, 5) + " Ki=" + String(PID_Temperatura.Kid, 6) +
          " u_ff=" + String(PID_Temperatura.u_ff, 3) + " u=" + String(PID_Temperatura.u, 3) + "\n";
+    t += "sistema=" + String(Sistema_Encendido ? "ENCENDIDO" : "APAGADO") + "\n";
     t += "humedad: SP=" + String(Setpoint_Humedad, 1) + " hist=±" + String(Histeresis_Humedad, 1) +
          " rele=" + String(Rele_Humedad_Encendido ? "ON" : "OFF") + "\n";
     webServer.send(200, "text/plain; charset=utf-8", t);
@@ -1273,9 +1688,6 @@ void manejarNoEncontrado() {
 // ============================================================
 // FUNCIONES WEBSOCKET
 // ============================================================
-bool Falla_Sensor = true;
-bool Sobretemperatura = false;   // T_inc >= Temperatura_Maxima_Seguridad: foco forzado a 0
-
 // Historial del scope: últimos 300 s a 1 muestra/s. Se envía a cada cliente al conectarse,
 // así la gráfica se reconstruye al volver a /scope desde otra pestaña de la interfaz.
 constexpr int SCOPE_CANALES = 8;
@@ -1343,6 +1755,8 @@ void enviarDatosScope() {
         json += "\""; json += SCOPE_CLAVES[c]; json += "\":"; json += numJson(m[c]); json += ",";
     }
     json += "\"falla\":" + String(Falla_Sensor ? 1 : 0);
+    json += ",\"on\":" + String(Sistema_Encendido ? 1 : 0);
+    json += ",\"man\":" + String(Modo_Manual ? 1 : 0);
     json += "}";
 
     wsServer.broadcastTXT(json);
@@ -1371,6 +1785,22 @@ void Lazo_de_Control()
 
   Falla_Sensor = !incubadora_ok;
   Sobretemperatura = false;
+  if (!Sistema_Encendido) {
+    // Apagado desde la interfaz: sensores y registro siguen, actuadores no.
+    Reiniciar_PID(PID_Temperatura);
+    Apagar_Actuadores();
+    return;
+  }
+  if (Modo_Manual && millis() - Ultimo_Latido_Manual_ms >= Timeout_Manual_ms) {
+    Salir_Modo_Manual();
+    Serial.println("Modo manual: la pestaña de depuración dejó de responder, vuelve a automático.");
+  }
+  if (Modo_Manual) {
+    Reiniciar_PID(PID_Temperatura);   // al volver a automático arranca limpio
+    Sobretemperatura = incubadora_ok && (T_inc >= Temperatura_Maxima_Seguridad);
+    Aplicar_Manual();
+    return;
+  }
   if (!incubadora_ok) {
     // Sin medición confiable no se puede cerrar el lazo: todo apagado y PID reiniciado.
     Reiniciar_PID(PID_Temperatura);
@@ -1402,7 +1832,9 @@ void Registrar_Datos(bool a_csv)
   portEXIT_CRITICAL(&muxSensors);
 
   const bool ambiente_ok = !isnan(T_amb) && (millis() - t_amb) < Limite_Sensor_Sin_Datos_ms;
-  const char* estado = Falla_Sensor     ? (ambiente_ok ? "FALLA_INC" : "AMBOS")
+  const char* estado = !Sistema_Encendido ? "APAGADO"
+                    : Modo_Manual      ? (Sobretemperatura ? "MANUAL_SOBRETEMP" : "MANUAL")
+                    : Falla_Sensor     ? (ambiente_ok ? "FALLA_INC" : "AMBOS")
                     : Sobretemperatura ? "SOBRETEMP"
                     : (ambiente_ok ? "OK" : "FALLA_AMB");
 
@@ -1441,13 +1873,12 @@ void setup()
 
   Escribir_Rele_Humedad(false);
   digitalWrite(EN_Calentador, HIGH);
-  digitalWrite(IN3_Ventilador, HIGH);
-  digitalWrite(ENB_Ventilador, HIGH);
 
   dht1.begin();
   dht2.begin();
 
   ledcAttach(RPWM_Calentador, FREQ, RESOLUTION);
+  ledcAttach(ENB_Ventilador, FREQ_VENTILADOR, RESOLUTION);
   Apagar_Actuadores();
 
   // Parámetros: valores por defecto -> sobrescritos por los guardados en flash
@@ -1455,6 +1886,12 @@ void setup()
                                Tiempo_de_Retardo_Sensor_Temperatura, K_Temperatura);
   Cargar_Parametros();
   Aplicar_Ganancias_PID(PID_Temperatura, Kp_Temperatura, Ti_Temperatura);
+
+  // Estado del botón virtual de encendido (por defecto encendido)
+  preferences.begin("control", true);
+  const bool encendido_guardado = preferences.getBool("on", true);
+  preferences.end();
+  Aplicar_Encendido(encendido_guardado, false);
 
   // Registro de datos en flash
   fsOk = LittleFS.begin(true);
@@ -1503,6 +1940,11 @@ void setup()
   webServer.on("/guardar", HTTP_POST, manejarGuardar);
   webServer.on("/config", HTTP_GET, manejarLeerConfig);
   webServer.on("/config", HTTP_POST, manejarGuardarConfig);
+  webServer.on("/sistema", HTTP_GET, manejarSistema);
+  webServer.on("/sistema", HTTP_POST, manejarSistema);
+  webServer.on(RUTA_DEPURACION, HTTP_GET, manejarPaginaDepuracion);
+  webServer.on("/api/depuracion", HTTP_GET, manejarDepuracion);
+  webServer.on("/api/depuracion", HTTP_POST, manejarDepuracion);
   // --- PORTAL CAUTIVO ---
   webServer.on("/generate_204", HTTP_GET, manejarPortalCautivo);        // Android
   webServer.on("/hotspot-detect.html", HTTP_GET, manejarPortalCautivo); // Apple (iOS/Mac)
@@ -1562,6 +2004,7 @@ void setup()
   Serial.println("WiFi : http://" + ipActual.toString() + RUTA_WIFI);
   Serial.println("Scope: http://" + ipActual.toString() + RUTA_SCOPE);
   Serial.println("Registro: http://" + ipActual.toString() + RUTA_REGISTRO);
+  Serial.println("Depuracion: http://" + ipActual.toString() + RUTA_DEPURACION);
   Serial.println("(o con nombre: http://" + String(HOST_MDNS) + ".local" + RUTA_SCOPE + ")");
 
   // ====== INICIO SERVIDORES Y WEBSOCKET ======
@@ -1585,6 +2028,8 @@ void loop()
     Tiempo_Anterior = Tiempo_Actual;
     Lazo_de_Control();
   }
+  Actualizar_Rampa_Calentador();
+  Actualizar_Ventilador();
 
   if (millis() - Ultimo_Registro_ms >= Registro_Intervalo_ms) {
     Ultimo_Registro_ms = millis();
